@@ -28,8 +28,9 @@ def run_archive_checks(scanner: ScannerService, identity, root: Path, eicar: byt
     try:
         for make in (rar4, rar5, lambda members: zip_archive(members, compression=zipfile.ZIP_STORED)):
             for infected in (False, True):
-                payload = make([("Holiday/one.jpg", first),
-                                ("Holiday/Nested/two.jpg", second + (eicar if infected else b""))])
+                payload = make([("Holiday/", b""), ("Holiday/one.jpg", first), ("Holiday/Nested/", b""),
+                                ("Holiday/Nested/two.jpg", second + (eicar if infected else b"")),
+                                ("Empty/", b"")])
                 archive.write_bytes(payload)
                 before = archive.stat()
                 result = scanner.scan_path(str(archive), identity=identity)
@@ -45,7 +46,7 @@ def run_archive_checks(scanner: ScannerService, identity, root: Path, eicar: byt
                 assert list(torrent.iterdir()) == [archive]
                 assert not list(scratch.glob("scan-*")), "archive scratch copies leaked"
                 assert not (Path(scanner.settings.data_dir) / "archive-scan").exists(), "custom storage fell back to data disk"
-                print(f"PASS archive_members real ClamD infected={infected} format={make.__name__}; original torrent unchanged", flush=True)
+                print(f"PASS archive_members with directory entries real ClamD infected={infected} format={make.__name__}; original torrent unchanged", flush=True)
 
         # Nested RARs share the parent's budget and still expose their payloads.
         archive.write_bytes(rar5([("padding-one.jpg", first), ("padding-two.jpg", second),

@@ -218,6 +218,7 @@ class _Reader:
             "read_open_fd": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]),
             "read_next_header": (ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]),
             "read_data": (ctypes.c_ssize_t, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]),
+            "read_data_skip": (ctypes.c_int, [ctypes.c_void_p]),
             "error_string": (ctypes.c_char_p, [ctypes.c_void_p]),
             "entry_pathname_utf8": (ctypes.c_char_p, [ctypes.c_void_p]),
             "entry_size": (ctypes.c_int64, [ctypes.c_void_p]),
@@ -254,12 +255,14 @@ def _vint(data: bytes, offset: int) -> tuple[int, int]:
     raise ArchiveError("invalid or truncated RAR header")
 
 
-def _validate_rar(descriptor: int, kind: str, max_headers: int) -> list[tuple[int, int | None]]:
+def _validate_rar(descriptor: int, kind: str, max_headers: int) -> list[tuple[int, int | None, int]]:
     """Require complete single-volume framing, including the end marker.
 
     Libarchive can report EOF at a missing end header or ignore trailing bytes.
     Walk bounded headers using pread; compressed payloads are still decoded and
     checked by libarchive. No compressed bytes are loaded during this pass.
+    Each member records its unpacked size, CRC32 and packed size, so directory
+    entries can be checked for hidden payloads without asking to decompress them.
     """
     size = os.fstat(descriptor).st_size
     position = 7 if kind == "rar" else 8
@@ -298,7 +301,7 @@ def _validate_rar(descriptor: int, kind: str, max_headers: int) -> list[tuple[in
                 unpacked_size = int.from_bytes(header[11:15], "little")
                 if flags & 0x100:
                     unpacked_size |= int.from_bytes(header[36:40], "little") << 32
-                members.append((unpacked_size, int.from_bytes(header[16:20], "little")))
+                members.append((unpacked_size, int.from_bytes(header[16:20], "little"), data_size))
             end = header_type == 0x7b
             if end and flags & 1:
                 raise ArchiveError("multipart RAR archives are not supported")
@@ -357,7 +360,7 @@ def _validate_rar(descriptor: int, kind: str, max_headers: int) -> list[tuple[in
                     checksum = int.from_bytes(header[offset:offset + 4], "little")
                 elif not file_flags & 1:  # Directories have no payload checksum.
                     raise ArchiveError("RAR5 member requires a CRC32 checksum for complete inspection")
-                members.append((unpacked_size, checksum))
+                members.append((unpacked_size, checksum, data_size))
             end = header_type == 5
             if end:
                 end_flags, _ = _vint(header, offset)
@@ -375,7 +378,7 @@ def _validate_rar(descriptor: int, kind: str, max_headers: int) -> list[tuple[in
     raise ArchiveError("RAR header count exceeds its limit")
 
 
-def _validate_container(descriptor: int, kind: str, max_headers: int) -> list[tuple[int, int | None]] | None:
+def _validate_container(descriptor: int, kind: str, max_headers: int) -> list[tuple[int, int | None, int]] | None:
     if kind in ("rar", "rar5"):
         return _validate_rar(descriptor, kind, max_headers)
     elif kind == "zip":
@@ -460,15 +463,24 @@ class _Extractor:
                 if not reader.entry_size_is_set(entry) or size < 0:
                     raise ArchiveError(f"archive member has no valid declared size: {label!r}")
                 checksum = None
+                packed_size = None
                 if manifest is not None:
                     if member_index >= len(manifest) or size != manifest[member_index][0]:
                         raise ArchiveError("archive parser disagrees with the declared member manifest")
                     checksum = manifest[member_index][1]
+                    packed_size = manifest[member_index][2]
                     member_index += 1
                 if size > self.limits.expanded_bytes - self.expanded:
                     raise ArchiveError("archive expanded-byte limit exceeded")
                 if kind_bits == stat.S_IFDIR:
-                    if size or reader.check(reader.read_data(archive, buffer, BLOCK_BYTES), archive):
+                    if size or packed_size:
+                        raise ArchiveError("archive directory contains unexpected data")
+                    if manifest is not None:
+                        # RAR5 rejects read_data even for a valid empty directory.
+                        # Both sizes were checked above; advance past the empty entry.
+                        reader.check(reader.read_data_skip(archive), archive)
+                    elif reader.check(reader.read_data(archive, buffer, BLOCK_BYTES), archive):
+                        # ZIP has no separate member manifest; retain its payload check.
                         raise ArchiveError("archive directory contains unexpected data")
                     continue
                 if shutil.disk_usage(".").free < size + self.limits.reserve_bytes:

@@ -32,7 +32,7 @@ LIMIT_DETECTION_MARKERS = (
 STREAM_CHUNK_BYTES = 1024 * 1024
 MAX_REPLY_BYTES = 1024 * 1024
 FileIdentity = tuple[int, int, int, int, int]
-SCANNER_IMPLEMENTATION_POLICY = "bounded-media-attachments-v3-archive-members"
+SCANNER_IMPLEMENTATION_POLICY = "bounded-media-attachments-v4-archive-directories"
 
 LARGE_VIDEO_FORMATS = frozenset(
     {

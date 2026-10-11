@@ -185,8 +185,31 @@ class ArchiveTests(unittest.TestCase):
         self.assert_cleaned()
 
     def test_directories_are_allowed_but_only_regular_members_are_scanned(self):
-        self.scan(zip_archive([("Photos/", b""), ("Photos/a.jpg", b"photo")]))
-        self.assertEqual(self.seen, [("Photos/a.jpg", b"photo")])
+        members = [("Photos/", b""), ("Photos/a.jpg", b"photo"), ("Photos/Nested/", b""),
+                   ("Photos/Nested/b.jpg", b"second photo"), ("Empty/", b"")]
+        for make in (rar4, rar5, zip_archive):
+            with self.subTest(format=make.__name__):
+                self.seen.clear()
+                payload = make(members)
+                result = self.scan(payload)
+                self.assertFalse(result[0])
+                self.assertEqual(self.seen, [("Photos/a.jpg", b"photo"),
+                                             ("Photos/Nested/b.jpg", b"second photo")])
+                self.assertIn("entries=5", result[2])
+                self.assertEqual(self.source.read_bytes(), payload)
+                self.assertEqual(list(self.source.parent.iterdir()), [self.source])
+                self.assert_cleaned()
+
+    def test_rar_directories_with_payloads_stay_held_even_with_zero_declared_size(self):
+        for make in (rar4, rar5):
+            for declared_size in (None, 0):
+                with self.subTest(format=make.__name__, declared_size=declared_size):
+                    payload = make([("Photos/", b"hidden payload"), ("Photos/a.jpg", b"photo")],
+                                   directory_size=declared_size)
+                    with self.assertRaisesRegex(ArchiveError, "directory contains unexpected data"):
+                        self.scan(payload)
+                    self.assertEqual(self.seen, [])
+                    self.assert_cleaned()
 
     def test_truncated_and_corrupt_members_fail_closed(self):
         for make in (rar4, rar5, zip_archive):
@@ -221,6 +244,7 @@ class ArchiveTests(unittest.TestCase):
         examples = [
             (zip_archive([("big", b"x" * 10000)]), replace(self.limits, expanded_bytes=20), "expanded-byte"),
             (zip_archive([("a", b"x"), ("b", b"y")]), replace(self.limits, files=1), "entry count"),
+            (rar5([("Photos/", b""), ("Photos/a.jpg", b"photo")]), replace(self.limits, files=1), "entry count"),
             (zip_archive([("nested.rar", rar5([("a", b"x")]))]), replace(self.limits, depth=1), "nesting"),
             (zip_archive([("a", b"x")]), replace(self.limits, reserve_bytes=2**62), "scratch space"),
         ]
