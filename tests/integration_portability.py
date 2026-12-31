@@ -35,7 +35,7 @@ COPY_DESTINATION = "/copy-target/portable-copies"
 PINNED_COPY_DESTINATION = "/copy-target/previous-copies"
 COPY_RULES = [{"source": "/downloads/Movies", "destination": COPY_DESTINATION, "enabled": True}]
 JOB_SNAPSHOT_FIELDS = (
-    "id", "state", "is_terminal", "staging_preference", "staging_actual",
+    "id", "state", "review_status", "is_terminal", "staging_preference", "staging_actual",
     "staging_root_initial", "staging_root_actual", "nas_staging_id", "nas_staging_label",
     "nas_staging_path", "nas_mount_marker", "scan_completed_at", "promoted_at",
     "hook_status", "hook_due_at", "hook_started_at", "hook_finished_at", "hook_error",
@@ -123,9 +123,13 @@ def seed(directory, identifier, *, local_fallback=False, hook_kind="script"):
             job.hook_copy_relative_path = "Archive/movie.mkv" if hook_kind == "copy" else None
             job.hook_attempts = 2
             job.hook_exit_code = 7
+        run = ScanRun(job_id=identifier, root_path=staging_root)
+        if identifier == "original":
+            job.review_status = "history"
+            run.review_history = json.dumps([{"action": "rescan", "reason": "private review note"}])
         db.add(job)
         db.commit()
-        db.add(ScanRun(job_id=identifier, root_path=staging_root))
+        db.add(run)
         db.add(ScanFile(job_id=identifier, relative_path="movie.mkv", size_bytes=123, mtime_ns=456, status="clean"))
         db.commit()
     engine.dispose()
@@ -227,6 +231,20 @@ def main():
             status, body = request(18001, "/jobs")
             assert status == 200
             restored_jobs = {job["id"]: job for job in json.loads(body)}
+            assert b"private review note" not in body
+            review_path = "/admin/jobs/original/review"
+            assert request(18001, review_path)[0] == 403
+            assert request(18001, review_path, token=token)[0] == 403
+            status, details = request(18001, review_path, token=new_token)
+            assert status == 200 and json.loads(details)["history"][0]["reason"] == "private review note"
+            assert not json.loads(details)["eligible"]
+            for action in ("approve", "rescan"):
+                data = {"revision": json.loads(details)["revision"], "reason": "test reason", "confirm": True}
+                url = f"{review_path}/{action}"
+                assert request(18001, url, payload=data)[0] == 403
+                assert request(18001, url, token=new_token, headers={"Origin": "https://other.invalid"}, payload=data)[0] == 403
+                status, message = request(18001, url, token=new_token, payload=data)
+                assert status == 409 and b"Resume Intake" in message
             for identifier, expected in expected_job_snapshots.items():
                 assert "hook_output" not in restored_jobs[identifier] and "magnet_uri" not in restored_jobs[identifier]
                 assert request(18001, f"/admin/jobs/{identifier}/output")[0] == 403

@@ -8,11 +8,18 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
 import zipfile
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
-from app.scanner import ScannerIdentity, ScannerLimitError, ScannerPolicyError, ScannerService, file_identity
+import pikepdf as pdf
+from PIL import Image
+
+from app.scanner import (
+    ScannerIdentity, ScannerLimitError, ScannerPolicyError, ScannerReviewError, ScannerService, file_identity,
+)
 
 
 ROOT = Path("/test")
@@ -27,6 +34,32 @@ CHAPTER_HASH_PAYLOAD = b"".join(
     for title in CHAPTER_HASH_TITLES
 )
 COVER_ART_CODECS = ("mjpeg", "png")
+
+
+def jpeg_warnings() -> dict[str, bytes]:
+    """Decodable fixtures with one specific marker anomaly each."""
+    output = io.BytesIO()
+    Image.new("RGB", (64, 64), "blue").save(output, format="JPEG")
+    data = output.getvalue()
+    assert data[2:11] == b"\xff\xe0\x00\x10JFIF\0" and data[20:24] == b"\xff\xdb\x00C"
+    return {
+        "JFIFdupAppMarker": data[:20] + data[2:],
+        "JFIFmarkerBadPosition": data[:2] + data[20:89] + data[2:20] + data[89:],
+        "SpuriousBytesBeforeSegment": data[:20] + b" " * 20 + data[20:],
+    }
+
+
+def picture_pdf(picture: bytes) -> bytes:
+    with pdf.Pdf.new() as document:
+        page = document.add_blank_page(page_size=(64, 64))
+        photo = document.make_stream(picture, Type=pdf.Name.XObject, Subtype=pdf.Name.Image,
+                                     Width=64, Height=64, ColorSpace=pdf.Name.DeviceRGB,
+                                     BitsPerComponent=8, Filter=pdf.Name.DCTDecode)
+        page.Resources = pdf.Dictionary(XObject=pdf.Dictionary(Photo=photo))
+        page.Contents = document.make_stream(b"q 64 0 0 64 0 0 cm /Photo Do Q")
+        output = io.BytesIO()
+        document.save(output, compress_streams=False)
+        return output.getvalue()
 
 
 def prepare() -> None:
@@ -112,6 +145,66 @@ def make_cover_video(codec: str, kind: str) -> Path:
     return path
 
 
+def check_multi_file_review(scanner, identity, pictures):
+    """Verify that a real ClamD finding survives the file loop and cannot hide a later detection."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app import reviews
+    from app.db import Base
+    from app.models import Job, ScanRun
+    from app.scan_coordinator import ScanClaim, ScanCoordinator
+    from test_scan_coordinator import make_job
+
+    root = ROOT / "mixed"
+    root.mkdir()
+    (root / "book.pdf").write_bytes(picture_pdf(pictures["JFIFdupAppMarker"]))
+    (root / "cover.jpg").write_bytes(pictures["JFIFmarkerBadPosition"])
+    (root / "back.jpg").write_bytes(pictures["SpuriousBytesBeforeSegment"])
+    last = root / "last.txt"
+    last.write_bytes(b"x" * 8192)  # The coordinator processes the smallest file first.
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, autoflush=False)
+    coordinator = ScanCoordinator()
+    coordinator.scanner = scanner
+    qbt = coordinator.qbt = Mock()
+    job = make_job("mixed")
+    job.staging_root_initial = str(ROOT)
+    job.qbt_hash = "f" * 40
+    qbt.get_torrent.return_value = SimpleNamespace(
+        hash=job.qbt_hash, tags=f"{job.managed_tag},{job.unique_tag}", state="pausedUP",
+        progress=1.0, amount_left=0, save_path=str(ROOT), content_path=str(root),
+    )
+    qbt.get_files.return_value = [
+        {"name": f"mixed/{f.name}", "size": f.stat().st_size, "priority": 1} for f in root.iterdir()
+    ]
+    with (patch("app.scan_coordinator.SessionLocal", sessions), patch("app.scan_coordinator.emit_event"),
+          patch("app.reviews.emit_event"), patch.object(scanner, "require_healthy", return_value=identity)):
+        with sessions() as db:
+            db.add_all([job, ScanRun(job_id="mixed", worker_id="fixture")])
+            db.commit()
+        coordinator.run_claim(ScanClaim("mixed", "fixture", False), threading.Event())
+        with sessions() as db:
+            report = reviews.review_report(db, "mixed", paused=False)
+            assert report["eligible"] and report["counts"] == dict(total=4, review=3, clean=1, infected=0, pending=0), report
+            assert next(f for f in report["files"] if f["path"] == "book.pdf")["images"][0]["pages"] == [1]
+            reviews.decide(db, coordinator, "mixed", report["revision"], approve=False)
+            db.get(Job, "mixed").state = "scanning"
+            db.get(ScanRun, "mixed").worker_id = "second"
+            db.commit()
+        last.write_bytes(b"x" * (8192 - len(EICAR)) + EICAR)
+        coordinator.run_claim(ScanClaim("mixed", "second", False), threading.Event())
+        with sessions() as db:
+            report = reviews.review_report(db, "mixed", paused=False)
+            assert not report["eligible"] and report["state"] == "scan_infected", report
+            assert report["counts"]["review"] == 3 and report["counts"]["infected"] == 1
+            assert "EICAR" in db.get(Job, "mixed").threat_name
+            qbt.set_location.assert_not_called()
+            qbt.resume.assert_not_called()
+    engine.dispose()
+    print("PASS real ClamD mixed job: 3 held, 1 clean, then full rescan with later EICAR blocking approval", flush=True)
+
+
 def run() -> None:
     scanner = ScannerService()
     scanner.settings = scanner.settings.model_copy(update={
@@ -136,19 +229,48 @@ def run() -> None:
     )
     print(f"Testing with {version}", flush=True)
     # Exercise the real parser, independent of the synthetic signature DB.
+    pictures = jpeg_warnings()
+    check_multi_file_review(scanner, identity, pictures)
+    for name, picture in pictures.items():
+        rule = f"Heuristics.Broken.Media.JPEG.{name}"
+        for kind, payload in (("jpeg", picture), ("pdf", picture_pdf(picture))):
+            original = ROOT / f"{name}.{kind}"
+            original.write_bytes(payload)
+            try:
+                scanner.scan_path(str(original), identity=identity)
+            except ScannerReviewError as exc:
+                report = exc.review
+                assert report and report["file_type"] == kind and report["rule"] == rule, (exc, report)
+                if name == "SpuriousBytesBeforeSegment" and kind == "pdf" and report["issues"]:
+                    # Some qpdf builds reject this JPEG during their independent stream decode.
+                    assert not report["complete"] and not report["eligible"], report
+                    assert any("stream decoding" in issue for issue in report["issues"]), report
+                else:
+                    assert report["complete"] and report["eligible"], report
+                assert not report["threat"], report
+                image, = report["images"]
+                assert image["rule"] == rule and image["size_bytes"] == len(picture), report
+                assert image["pages"] == ([1] if kind == "pdf" else []), report
+                assert original.read_bytes() == payload
+                print(f"PASS real ClamD {kind}: {name} independently localized and held", flush=True)
+            else:
+                raise AssertionError(f"{kind} with {name} bypassed review")
     jfif = bytes.fromhex("ff e0 00 10 4a 46 49 46 00 01 01 00 00 01 00 01 00 00")
     cover = ROOT / "duplicate-header.jpg"
     cover.write_bytes(b"\xff\xd8" + jfif * 2 + bytes.fromhex("ff da 00 08 01 01 00 00 3f 00") + bytes(300) + b"\xff\xd9")
     try:
         scanner.scan_path(str(cover), identity=identity)
-    except ScannerPolicyError as exc:
+    except ScannerReviewError as exc:
         assert "Duplicate JFIF" in str(exc) and 'stage="native"' in str(exc), exc
+        assert not exc.review["eligible"], "Undecodable JPEG must not be approvable"
         print("PASS duplicate JFIF review with real ClamD", flush=True)
     else:
         raise AssertionError("Duplicate JFIF should require review")
     zipped = ROOT / "duplicate-header.zip"
+    cover.write_bytes(pictures["JFIFdupAppMarker"])
     with zipfile.ZipFile(zipped, "w") as archive:
         archive.writestr("artwork/poster.jpg", cover.read_bytes())
+        archive.writestr("artwork/poster-2.jpg", cover.read_bytes())
     scratch = Path(os.environ.get("TI_TEST_ARCHIVE_SCRATCH", str(ROOT / "external-archive-scratch")))
     scratch.mkdir(exist_ok=True)
     marker = scratch / ".mounted"
@@ -160,21 +282,24 @@ def run() -> None:
     try:
         with patch.object(scanner, "settings", zip_settings):
             scanner.scan_path(str(zipped), identity=identity)
-    except ScannerPolicyError as exc:
+    except ScannerReviewError as exc:
         assert "Duplicate JFIF" in str(exc) and 'archive_member="artwork/poster.jpg"' in str(exc), exc
+        assert exc.review["eligible"] and exc.review["file_type"] == "archive", exc.review
+        assert [image["archive_member"] for image in exc.review["images"]] == [
+            "artwork/poster.jpg", "artwork/poster-2.jpg",
+        ], exc.review
         print("PASS duplicate JFIF located inside native ZIP with real ClamD", flush=True)
     else:
         raise AssertionError("ZIP with duplicate JFIF should require review")
-    picture = (ROOT / "cover-mjpeg-clean.image").read_bytes()
-    cover.write_bytes(picture[:2] + jfif * 2 + picture[2:])
     embedded = make_video("duplicate-cover.mkv", "matroska", attachment=cover.name,
                           filename="poster.jpg", mimetype="image/jpeg")
     try:
         scanner.scan_path(str(embedded), identity=identity)
-    except ScannerPolicyError as exc:
+    except ScannerReviewError as exc:
         assert all(detail in str(exc) for detail in (
             "Duplicate JFIF", 'stage="attachment"', "stream_index=1", "attachment=",
         )), exc
+        assert exc.review["eligible"] and exc.review["images"][0]["stream_index"] == 1, exc.review
         print("PASS duplicate JFIF located in extracted MKV cover with real ClamD", flush=True)
     else:
         raise AssertionError("Attached duplicate JFIF should require review")

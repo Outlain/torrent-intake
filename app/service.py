@@ -455,9 +455,10 @@ class JobService:
 
     @staticmethod
     def _clearable_jobs(states: set[str]):
-        # Only an explicit Forget may dismiss held threats or failed actions.
+        # Only an explicit Forget may dismiss review history, held threats or failed actions.
         return and_(
             Job.is_terminal.is_(True),
+            Job.review_status.is_(None),
             Job.state.in_(states - {"infected_held"}),
             or_(Job.hook_status.is_(None), Job.hook_status.in_(("succeeded", "cancelled"))),
             ~select(ScanFile.id).where(

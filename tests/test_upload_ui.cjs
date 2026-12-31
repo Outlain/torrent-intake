@@ -59,6 +59,17 @@ let container, browser;
       last_error: warning, nas_staging_path: '/nas/' + 'long-path'.repeat(70)};
     const allJobs = [queuedJob, unavailableFallbackJob, unavailableNasJob, hookedJob, copiedJob,
       scanningJob, pendingPauseJob, pausedJob, errorJob];
+    const heldJob = {...errorJob, id: 'review-test', state: 'review_required', review_status: 'required'};
+    const reviewRequests = [], decisions = [];
+    const rule = 'Heuristics.Broken.Media.JPEG.JFIFdupAppMarker';
+    const report = {job_id: heldJob.id, revision: 'report-A', eligible: true, blockers: [],
+      destination: '/downloads/Review', counts: {total: 3, clean: 2, review: 1, pending: 0, infected: 0},
+      files: [{file_type: 'pdf', path: 'book/'.repeat(20) + '<img src=x onerror=alert(1)>.pdf', size_bytes: 124567,
+        complete: true, eligible: true, rule, sha256: 'f'.repeat(64), message: 'JPEG warning', issues: [],
+        page_count: 21, object_count: 50, image_count: 3,
+        images: [{pages: [3, 12], object_id: 33, width: 492, height: 123, size_bytes: 12345, rule, threat: null}]}],
+      history: [{at: '2026-01-01T12:00:00Z', action: 'rescan', reason: '<img src=x onerror=alert(1)> before release'}]};
+    let staleReview = false;
     let unchangedResponses = 0;
     const outputRequests = [];
     let finalDestinationPaused = false, knownPathRequests = 0, controllerStatusOverride = null, acceptDialogs = true;
@@ -109,20 +120,34 @@ let container, browser;
         return respond({hook_status: 'cancelled', message: 'Copy cancelled. No files were removed.'});
       }
       if (path === '/controller/status' && controllerStatusOverride) return respond(controllerStatusOverride);
+      if (path.startsWith('/admin/jobs/review-test/review')) {
+        reviewRequests.push(request.headers());
+        if (request.method() === 'GET') return respond({...report, state: heldJob.state});
+        decisions.push({path, body: JSON.parse(request.postData())});
+        if (staleReview) return respond({detail: 'Stale review revision'}, 409);
+        await new Promise(resolve => setTimeout(resolve, 180));
+        const approved = path.endsWith('/approve');
+        heldJob.state = approved ? 'done' : 'scan_pending';
+        heldJob.review_status = approved ? 'approved' : 'history';
+        return respond({message: 'Request accepted'});
+      }
       if (path === '/jobs') {
         const params = new URL(request.url()).searchParams;
         const offset = Number(params.get('offset')), limit = Number(params.get('limit'));
         assert.equal(limit, 50);
-        const filtered = params.get('filter') === 'failed' ? allJobs.filter(job => job.state === 'error') : [...allJobs];
+        const waiting = allJobs.filter(job => job.state === 'review_required');
+        const filtered = params.get('filter') === 'failed' ? allJobs.filter(job => job.state === 'error')
+          : params.get('filter') === 'review_required' ? [...waiting] : [...allJobs];
         if (params.get('sort') === 'oldest') filtered.reverse();
         const body = JSON.stringify(filtered.slice(offset, offset + limit).map(({hook_output, ...job}) => job));
-        const etag = '"' + createHash('sha256').update(body + filtered.length).digest('hex') + '"';
+        const etag = '"' + createHash('sha256').update(body + filtered.length + '/' + waiting.length).digest('hex') + '"';
         if (request.headers()['if-none-match'] === etag) {
           unchangedResponses++;
           return request.respond({status: 304, headers: {etag}});
         }
         return request.respond({status: 200, contentType: 'application/json', body, headers: {
           etag, 'X-Total-Count': String(filtered.length), 'X-Failed-Count': '1', 'X-Clearable-Count': '0',
+          'X-Review-Count': String(waiting.length),
         }});
       }
       if (path.endsWith('/output') && path.startsWith('/admin/jobs/')) {
@@ -401,12 +426,99 @@ let container, browser;
       await click('#torrent-files-clear');
       assert.match(await page.$eval('#torrent-file-summary', node => node.textContent), /No .torrent/);
     }
-    // Deployment overrides remain read-only even after administration unlock.
+    // The table may reveal that a job needs review, never its private report.
+    const reviewSelector = '[data-review-job="review-test"]';
+    allJobs.push(heldJob);
+    await page.evaluate(() => loadJobs({silent: true}));
+    assert.match(await page.$eval('#review-count', node => node.textContent), /1$/);
+    await click('#review-count');
+    await page.waitForFunction(() => document.querySelector('#jobs-range').textContent === '1–1 of 1');
+    assert.equal(await page.$eval('#jobs-filter-select', node => node.value), 'review_required');
+    assert(await page.$eval('[data-state="review_required"]', node => getComputedStyle(node).color === 'rgb(233, 178, 77)'));
+    await click(reviewSelector);
+    assert.equal(reviewRequests.length, 0);
+    assert.equal(await page.$eval('#settings-dialog', node => node.hidden), false);
     const token = docker('exec', container, 'cat', '/app/data/admin-token');
-    await click('#settings-open-button');
     await fill('#admin-token-input', token);
     await click('#admin-unlock');
     await page.waitForFunction(() => !document.querySelector('#edit-qbt_host').disabled);
+    await click('#settings-close-button');
+    const reportReady = () => page.waitForSelector('#review-report section', {visible: true});
+    await reportReady();
+    const reportText = await page.$eval('#review-report', node => node.textContent);
+    assert.match(reportText, /2 clean.*1 flagged.*3 images checked.*PDF pages 3, 12.*Object 33.*Review history.*before release/s);
+    assert.equal(await page.$('#scan-review-dialog img'), null, 'untrusted report paths and history must remain text');
+    await click('#review-hold');
+    await page.waitForFunction(() => !document.querySelector('#scan-review-dialog').open);
+    assert.equal(decisions.length, 0, 'keeping a job on hold makes no changes');
+    await page.select('#jobs-filter-select', 'all');
+    await page.waitForSelector('[data-retry-hook]');
+    const reason = 'Reviewed the duplicate image marker';
+    for (const width of [1440, 390]) {
+      await page.setViewport({width, height: 900});
+      Object.assign(heldJob, {state: 'review_required', review_status: 'required'});
+      await page.evaluate(() => loadJobs({silent: true}));
+      await click(reviewSelector);
+      await reportReady();
+      assert(await page.$eval('#scan-review-dialog', node => node.scrollWidth <= node.clientWidth + 1),
+        `scan report overflows at ${width}px`);
+      const before = decisions.length;
+      await fill('#review-reason', 'short');
+      await click('#review-confirm');
+      assert(await page.$eval('#review-approve', node => node.disabled));
+      await fill('#review-reason', '  ' + reason + '  ');
+      await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('#review-report h4')));
+      heldJob.last_error += ' updated';
+      await page.evaluate(() => loadJobs({silent: true}));
+      assert.equal(await page.evaluate(() => getSelection().toString()), report.files[0].path);
+      assert.equal(await page.$eval('#review-reason', node => node.value.trim()), reason);
+      acceptDialogs = false;
+      await click('#review-approve');
+      assert.equal(decisions.length, before, 'dismissing approval must do nothing');
+      acceptDialogs = true;
+      staleReview = true;
+      await click('#review-approve');
+      await page.waitForFunction(() => document.querySelector('#review-status').textContent.includes('Stale review'));
+      assert(await page.$eval('#review-approve', node => node.disabled));
+      staleReview = false;
+      report.revision += '-fresh';
+      await click('#review-refresh');
+      await reportReady();
+      assert(!(await page.$eval('#review-confirm', node => node.checked)));
+      await fill('#review-reason', reason);
+      assert(await page.$eval('#review-approve', node => node.disabled));
+      await click('#review-confirm');
+      await page.$eval('#review-approve', button => { button.click(); button.click(); });
+      await page.waitForFunction(() => document.querySelector('[data-review-job]').textContent.includes('Approved'));
+      assert.equal(decisions.length, before + 2, 'one stale and one successful request only');
+      assert.deepEqual(decisions.at(-1), {path: '/admin/jobs/review-test/review/approve',
+        body: {revision: report.revision, reason, confirm: true}});
+      await click(reviewSelector);
+      await reportReady();
+      assert(await page.$eval('#review-approve', node => node.hidden));
+      assert(await page.$eval('#review-rescan', node => node.hidden));
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('#scan-review-dialog').open);
+      await page.waitForFunction(() => !document.querySelector('#review-report').childNodes.length);
+      assert.equal(await page.$eval('#review-report', node => node.textContent), '', 'closing clears the private report');
+    }
+    Object.assign(heldJob, {state: 'review_required', review_status: 'required'});
+    await page.evaluate(() => loadJobs({silent: true}));
+    report.eligible = false;
+    report.blockers = ['Cannot inspect all images'];
+    report.files[0].complete = false;
+    report.files[0].images[0].threat = 'Test detection';
+    await click(reviewSelector);
+    await reportReady();
+    assert(await page.$eval('#review-approve', node => node.hidden));
+    assert.match(await page.$eval('#review-report', node => node.textContent), /Cannot inspect all images.*Test detection/s);
+    await click('#review-rescan');
+    await page.waitForFunction(() => document.querySelector('[data-review-job]').textContent === 'Review history');
+    assert.deepEqual(decisions.at(-1), {path: '/admin/jobs/review-test/review/rescan', body: {revision: report.revision}});
+    assert(reviewRequests.every(headers => headers['x-ti-admin-token'] === token), 'all review requests require admin auth');
+
+    // Deployment overrides remain read-only even after administration unlock.
+    await click('#settings-open-button');
     assert.equal(await page.$('#edit-nas_staging_locations'), null);
     assert.equal(await page.$('#edit-default_nas_staging_id'), null);
     assert.equal(await page.$('#edit-post_promotion_copy_enabled'), null, 'copy environment overrides must remain read-only');

@@ -23,7 +23,8 @@ from .copy_action import validate_destination as validate_copy_destination
 from .db import SessionLocal
 from .event_writer import emit_event
 from .integrity import verify_inventory
-from .models import Job, ScanFile
+from .models import Job, ScanFile, ScanRun
+from .reviews import approved_ids
 from .paths import canonical_final_parent
 from .qbt import QbtService
 from .scanner import FileIdentity, ScanInterrupted, file_identity
@@ -252,11 +253,13 @@ class PostPromotionRunner:
         except (OSError, StorageUnavailable) as exc:
             raise HookNotReady(f"promoted content/mount is unavailable: {exc}") from exc
         scanned = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
-        if not scanned or any(item.status != "clean" for item in scanned):
+        approved = approved_ids(job, db.get(ScanRun, job.id), scanned)
+        if not scanned or any(item.status != "clean" and item.id not in approved for item in scanned):
             raise RuntimeError("promoted content has no complete clean scan manifest")
         try:
             verify_inventory(
-                source, actual, scanned, moved=True, should_stop=stop_event.is_set if stop_event else None,
+                source, actual, scanned, moved=True, approved=approved,
+                should_stop=stop_event.is_set if stop_event else None,
             )
             if _filesystem_manifest(source, stop_event) != actual:
                 raise RuntimeError("Promoted files changed during hook integrity checks")

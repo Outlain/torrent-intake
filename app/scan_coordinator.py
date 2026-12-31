@@ -15,7 +15,9 @@ from uuid import uuid4
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, load_only
 
+from . import reviews
 from .config import get_settings
+from .jpeg_review import JPEG_RULES, blocked
 from .db import SessionLocal
 from .event_writer import emit_event
 from .integrity import (
@@ -27,6 +29,7 @@ from .torrent_guard import TorrentSafetyGuard
 from .storage import StorageUnavailable
 from .scanner import (
     ScanInterrupted,
+    ScanResult,
     ScannerDefinitionsStale,
     ScannerIdentity,
     ScannerPolicyError,
@@ -37,7 +40,7 @@ from .scanner import (
 )
 
 
-SCAN_QUEUE_STATES = {"scan_pending", "scanning", "scan_paused"}
+SCAN_QUEUE_STATES = {"scan_pending", "scanning", "scan_paused", "review_required"}
 SCAN_ACTION_STATES = {
     "scan_clean",
     "promoting",
@@ -94,6 +97,13 @@ class ScanCoordinator:
             run = ScanRun(job_id=job.id)
             db.add(run)
 
+        if job.review_status:
+            if run.verdict == "approved":
+                items = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
+                reviews.record_action(job, run, items, "invalidated", "Fresh scan required before promotion")
+                reviews.reset_checkpoints(run, items)
+            job.review_status = "history"
+        run.review_id = None
         run.pause_requested = False
         run.failure_count = 0
         run.queued_at = run.queued_at or now
@@ -118,7 +128,8 @@ class ScanCoordinator:
         now = datetime.utcnow()
         jobs = list(
             db.scalars(
-                select(Job).where(Job.state.in_(tuple(SCAN_QUEUE_STATES | SCAN_ACTION_STATES)))
+                # Completed reviews own no lease or worker and can wait indefinitely.
+                select(Job).where(Job.state.in_((SCAN_QUEUE_STATES | SCAN_ACTION_STATES) - {"review_required"}))
             )
         )
 
@@ -377,7 +388,7 @@ class ScanCoordinator:
                         .limit(1)
                     )
                     if scan_file is None:
-                        # Rebuild once after all checkpoints are clean so files added or
+                        # Rebuild once after all checkpoints are complete so files added or
                         # changed during a long scan cannot bypass the promotion gate.
                         self._prepare_manifest(
                             db,
@@ -403,16 +414,19 @@ class ScanCoordinator:
                             continue
                         torrent = self._find_torrent(job)
                         if torrent is None:
-                            raise RuntimeError("qBittorrent torrent disappeared before clean-scan completion")
+                            raise RuntimeError("qBittorrent torrent disappeared before scan completion")
                         verified_content = self.guard.validate_staging(
                             db, job, torrent, require_paused=True
                         )
                         if Path(run.root_path or "").resolve() != verified_content:
                             raise RuntimeError("torrent content path changed during scanning")
                         files = self.qbt.get_files(job.qbt_hash)
-                        scanned = self._clean_checkpoints(db, job, run)
+                        scanned = self._completed_checkpoints(db, job, run)
                         validate_selected_files(torrent, verified_content, files, scanned)
-                        self._finish_clean_scan(db, job, run)
+                        if any(item.status == "review" for item in scanned):
+                            self._finish_review(db, job, run, scanned)
+                        else:
+                            self._finish_clean_scan(db, job, run)
                         return
 
                     absolute_path = self._absolute_scan_path(run.root_path, scan_file.relative_path)
@@ -432,13 +446,34 @@ class ScanCoordinator:
                     db.commit()
 
                     expected = checkpoint_identity(scan_file)
-                    result = self.scanner.scan_path(
-                        str(absolute_path),
-                        identity=identity,
-                        heartbeat=lambda: self._heartbeat(claim, stop_event),
-                        should_stop=stop_event.is_set,
-                        expected_file_identity=expected,
-                    )
+                    review = review_message = None
+                    started = time.monotonic()
+                    try:
+                        result = self.scanner.scan_path(
+                            str(absolute_path),
+                            identity=identity,
+                            heartbeat=lambda: self._heartbeat(claim, stop_event),
+                            should_stop=stop_event.is_set,
+                            expected_file_identity=expected,
+                        )
+                        if not result.clean and not result.infected:
+                            raise ScannerPolicyError("Scan returned no definitive verdict")
+                    except ScannerReviewError as exc:
+                        if exc.kind != "scan_broken_media" or exc.rule.casefold() not in JPEG_RULES:
+                            raise
+                        # Keep the warning as its own checkpoint so the rest of the job
+                        # is scanned and any subsequent threat still takes precedence.
+                        review = exc.review or blocked(exc.rule, "unknown", "No independent image check available.")
+                        source = absolute_path.name if scan_file.relative_path == "." else scan_file.relative_path
+                        review_message = str(exc.with_context(file=source))
+                        threat = review.get("threat") or next(
+                            (image["threat"] for image in review["images"] if image.get("threat")), None
+                        )
+                        result = ScanResult(
+                            clean=False, infected=bool(threat), threat_name=threat, identity=identity,
+                            scan_started_at=scan_file.scan_started_at, duration_seconds=time.monotonic() - started,
+                            scan_method="jpeg_review",
+                        )
                     digest = None
                     if not result.infected:
                         digest = result.content_sha256 or content_digest(
@@ -453,7 +488,8 @@ class ScanCoordinator:
                     if not job or not run or not scan_file or run.worker_id != claim.worker_id:
                         raise ScanInterrupted("scan tracking was removed or reclaimed")
 
-                    scan_file.status = "infected" if result.infected else "clean"
+                    scan_file.status = "infected" if result.infected else "review" if review else "clean"
+                    scan_file.review_json = json.dumps(review, ensure_ascii=True) if review else None
                     scan_file.content_sha256 = digest
                     scan_file.threat_name = result.threat_name
                     scan_file.scanner_version = result.identity.raw_version
@@ -465,7 +501,7 @@ class ScanCoordinator:
                     scan_file.scan_started_at = result.scan_started_at
                     scan_file.scan_duration_seconds = result.duration_seconds
                     scan_file.scanned_at = datetime.utcnow()
-                    scan_file.last_error = None
+                    scan_file.last_error = review_message
                     run.completed_files += 1
                     run.completed_bytes += scan_file.size_bytes
                     run.current_file = None
@@ -478,6 +514,7 @@ class ScanCoordinator:
 
                     if result.infected:
                         run.verdict = "infected"
+                        self._retain_partial_report(db, job, current=scan_file)
                         job.threat_name = result.threat_name or "unknown"
                         job.scan_completed_at = datetime.utcnow()
                         job.state = "scan_infected"
@@ -728,8 +765,9 @@ class ScanCoordinator:
                 or item.inode != inode
                 or root_changed
                 or version_changed
-                or (item.status == "clean" and not item.content_sha256)
-                or item.status not in {"pending", "clean"}
+                or (item.status in {"clean", "review"} and not item.content_sha256)
+                or (item.status == "review" and not item.review_json)
+                or item.status not in {"pending", "clean", "review"}
             ):
                 item.size_bytes = size_bytes
                 item.mtime_ns = mtime_ns
@@ -737,6 +775,7 @@ class ScanCoordinator:
                 item.device = device
                 item.inode = inode
                 item.status = "pending"
+                item.review_json = None
                 item.content_sha256 = None
                 item.threat_name = None
                 item.scanned_at = None
@@ -755,9 +794,9 @@ class ScanCoordinator:
         files = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
         run.root_path = str(root)
         run.total_files = len(files)
-        run.completed_files = sum(1 for item in files if item.status == "clean")
+        run.completed_files = sum(1 for item in files if item.status in {"clean", "review"})
         run.total_bytes = sum(item.size_bytes for item in files)
-        run.completed_bytes = sum(item.size_bytes for item in files if item.status == "clean")
+        run.completed_bytes = sum(item.size_bytes for item in files if item.status in {"clean", "review"})
         self._sync_run_identity(run, identity)
         run.current_file = None
         run.current_file_started_at = None
@@ -848,6 +887,7 @@ class ScanCoordinator:
             scan_file.inode = stat.st_ino
             scan_file.status = "pending"
             scan_file.content_sha256 = None
+            scan_file.review_json = None
             scan_file.scanned_at = None
             scan_file.scanner_version = None
             scan_file.engine_version = None
@@ -859,13 +899,13 @@ class ScanCoordinator:
             scan_file.scan_duration_seconds = None
 
     @staticmethod
-    def _clean_checkpoints(db: Session, job: Job, run: ScanRun) -> list[ScanFile]:
+    def _completed_checkpoints(db: Session, job: Job, run: ScanRun) -> list[ScanFile]:
         scanned = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
         if (not scanned or len(scanned) != run.total_files or run.completed_files != run.total_files
                 or sum(item.size_bytes for item in scanned) != run.total_bytes
                 or run.completed_bytes != run.total_bytes
-                or any(item.status != "clean" or not item.content_sha256 for item in scanned)):
-            raise InventoryMismatch("Missing or incomplete clean checkpoints. Rescan required.")
+                or any(item.status not in {"clean", "review"} or not item.content_sha256 for item in scanned)):
+            raise InventoryMismatch("Missing or incomplete scan checkpoints. Rescan required.")
         return scanned
 
     def verify_promotion(
@@ -884,22 +924,31 @@ class ScanCoordinator:
             return False
         run = db.get(ScanRun, job.id)
         try:
-            if not run or run.verdict != "clean" or not job.scan_completed_at:
-                raise InventoryMismatch("No completed clean scan. Rescan required.")
+            if not run or run.verdict not in {"clean", "approved"} or not job.scan_completed_at:
+                raise InventoryMismatch("No completed clean scan or approval. Rescan required.")
             if not moved and run.root_path != str(content):
                 raise InventoryMismatch("Torrent staging path changed after scanning")
-            scanned = self._clean_checkpoints(db, job, run)
+            scanned = self._completed_checkpoints(db, job, run)
+            approved = reviews.approved_ids(job, run, scanned)
+            if approved and not moved:
+                reviews.require_current_scanner(self, run, scanned)
             validate_selected_files(torrent, content, qbt.get_files(job.qbt_hash), scanned)
             actual = inventory()
-            verify_inventory(content, actual, scanned, moved=moved, should_stop=stopped)
-            if moved:
+            verify_inventory(content, actual, scanned, moved=moved, should_stop=stopped, approved=approved)
+            if moved or approved:
                 # A cross-volume verification can take time. Recheck the whole
                 # tree and live ownership before allowing category/resume.
                 if inventory() != actual:
                     raise InventoryMismatch("Promoted files changed during verification")
                 live = qbt.get_torrent(job.qbt_hash)
-                if live is None or self.guard.validate_destination(db, job, live) != content:
+                if live is None:
+                    raise InventoryMismatch("Torrent unavailable during promotion verification")
+                checked = (self.guard.validate_destination(db, job, live) if moved else
+                           self.guard.validate_staging(db, job, live, require_paused=True))
+                if checked != content:
                     raise InventoryMismatch("Torrent changed during promotion verification")
+                if approved:
+                    validate_selected_files(live, content, qbt.get_files(job.qbt_hash), scanned)
         except ScanInterrupted:
             # A shutdown may interrupt a long destination read. The committed
             # promoting state stays resumable without a failed-attempt penalty.
@@ -916,6 +965,36 @@ class ScanCoordinator:
         return not stopped() and db.scalar(
             select(Job.state).where(Job.id == job.id)
         ) == "promoting"
+
+    @staticmethod
+    def _retain_partial_report(db: Session, job: Job, *, current: ScanFile | None = None) -> None:
+        # A later infection or policy failure must take precedence, but keep
+        # earlier JPEG diagnostics readable without exposing any decision.
+        if (current and current.review_json) or db.scalar(
+            select(ScanFile.id).where(ScanFile.job_id == job.id, ScanFile.status == "review").limit(1)
+        ):
+            job.review_status = "history"
+
+    def _finish_review(self, db: Session, job: Job, run: ScanRun, scanned: list[ScanFile]) -> None:
+        held = [item for item in scanned if item.status == "review"]
+        run.verdict = "review"
+        run.review_id = uuid4().hex
+        run.current_file = run.current_file_started_at = None
+        run.last_error = held[0].last_error
+        run.updated_at = job.updated_at = datetime.utcnow()
+        job.scan_completed_at = None
+        job.state = "review_required"
+        job.review_status = "required"
+        job.is_terminal = False
+        job.last_error = f"Review required for {len(held)} file(s). {run.last_error}"
+        self._release_lease(run)
+        reviews.record_action(job, run, scanned, "required", "JPEG findings held for review")
+        db.commit()
+        try:
+            emit_event("scan_review_required", "warning", run.last_error, job_id=job.id,
+                       failure_kind="scan_broken_media", held_files=len(held), total_files=len(scanned))
+        except Exception:
+            self.logger.exception("Could not emit review notice for job %s", job.id)
 
     def _finish_clean_scan(self, db: Session, job: Job, run: ScanRun) -> None:
         run.verdict = "clean"
@@ -1007,6 +1086,7 @@ class ScanCoordinator:
 
         if run.failure_count >= max(self.settings.scan_max_failures, 1):
             job.state = "error"
+            self._retain_partial_report(db, job)
             job.is_terminal = True
             job.last_error = f"Scanner failed after {run.failure_count} attempts: {message}"
         elif run.pause_requested:
@@ -1100,6 +1180,7 @@ class ScanCoordinator:
         job.state = "error"
         job.is_terminal = True
         job.last_error = f"Scanner safety check blocked promotion: {message}"
+        self._retain_partial_report(db, job)
         job.updated_at = now
         run.verdict = "error"
         run.last_error = message
@@ -1377,7 +1458,8 @@ class ScanCoordinator:
             "scanning": "Scanning",
             "scan_paused": "Scan paused",
             "scan_clean": "Scan clean; promotion queued",
-            "promoting": "Promoting clean torrent",
+            "review_required": "Review required",
+            "promoting": "Promoting with administrator approval" if job.review_status == "approved" else "Promoting clean torrent",
             "scan_infected": "Threat found; safe action queued",
             "quarantining_infected": "Moving infected torrent to quarantine",
             "deleting_infected": "Deleting infected torrent",

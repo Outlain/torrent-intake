@@ -146,6 +146,9 @@ class ScanReviewTests(unittest.TestCase):
                 patch("app.scan_coordinator.SessionLocal", sessions),
                 patch.object(coordinator, "_find_torrent", return_value=torrent),
                 patch.object(coordinator.qbt, "pause"),
+                patch.object(coordinator.qbt, "get_files", return_value=[
+                    {"name": label, "priority": 1, "size": 4 if path == album else self.path.stat().st_size}
+                ]),
                 patch.object(coordinator.scanner, "require_healthy", return_value=identity()),
                 patch.object(coordinator.scanner, "_scan_descriptor_window", return_value=REPLY),
                 patch("app.scan_coordinator.emit_event") as emitted,
@@ -155,8 +158,8 @@ class ScanReviewTests(unittest.TestCase):
                 job = db.get(Job, name)
                 run = db.get(ScanRun, name)
                 row = db.scalar(select(ScanFile).where(ScanFile.job_id == name))
-                self.assertEqual((job.state, run.verdict, row.status), ("error", "error", "error"))
-                self.assertTrue(job.is_terminal)
+                self.assertEqual((job.state, run.verdict, row.status), ("review_required", "review", "review"))
+                self.assertFalse(job.is_terminal)
                 self.assertIsNone(job.threat_name)
                 self.assertIsNone(run.current_file)
                 self.assertIsNone(run.worker_id)
@@ -166,6 +169,6 @@ class ScanReviewTests(unittest.TestCase):
                 for value in (RULE, 'stage="native"', 'Duplicate JFIF', f'file="{label}"'):
                     self.assertIn(value, job.last_error)
                 emitted.assert_called_once()
-                self.assertEqual(emitted.call_args.args[0], "scan_failed")
+                self.assertEqual(emitted.call_args.args[0], "scan_review_required")
                 self.assertEqual(emitted.call_args.kwargs["failure_kind"], "scan_broken_media")
                 self.assertEqual(emitted.call_args.args[2], row.last_error)

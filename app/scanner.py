@@ -17,9 +17,11 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from subprocess import CompletedProcess
 
-from .config import get_settings
+from . import jpeg_review
 from .archive_tools import ArchiveError, ArchiveLimits, archive_format, require_archive_storage, scan_archive
+from .config import get_settings
 from .media_tools import MAX_SINGLE_ALLOCATION_BYTES, MAX_STDOUT_BYTES, MediaToolError, run_media_tool
+from .pdf_review import MAX_SECONDS as JPEG_REVIEW_TIMEOUT_SECONDS, inspect_document
 
 VERSION_PATTERN = re.compile(r"ClamAV\s+([^/\s]+)/([^/\s]+)/([^\r\n]+)", re.IGNORECASE)
 LIMIT_DETECTION_MARKERS = (
@@ -33,10 +35,9 @@ STREAM_CHUNK_BYTES = 1024 * 1024
 # The bundled 4 GiB tmpfs also holds the daemon's logs and parser scratch.
 # Bound concurrent staged streams even when the scan queue is boosted.
 CLAMD_STAGING_BUDGET = 3 * 1024**3
-DUPLICATE_JFIF = "heuristics.broken.media.jpeg.jfifdupappmarker"
 MAX_REPLY_BYTES = 1024 * 1024
 FileIdentity = tuple[int, int, int, int, int]
-SCANNER_IMPLEMENTATION_POLICY = "bounded-media-attachments-v4-archive-directories"
+SCANNER_IMPLEMENTATION_POLICY = "bounded-media-attachments-v5-jpeg-review"
 
 LARGE_VIDEO_FORMATS = frozenset(
     {
@@ -177,20 +178,70 @@ class ScannerPolicyError(RuntimeError):
 class ScannerReviewError(ScannerPolicyError):
     """A ClamD review finding. Preserve its category across nested scans."""
 
-    def __init__(self, message: str, *, kind: str, rule: str) -> None:
+    def __init__(self, message: str, *, kind: str, rule: str, review: dict | None = None) -> None:
         super().__init__(message)
         self.kind = kind
         self.rule = rule
+        self.review = review
+
+    def with_review(self, review: dict) -> ScannerReviewError:
+        return ScannerReviewError(str(self), kind=self.kind, rule=self.rule, review=review)
 
     def with_context(self, **fields: str | int) -> ScannerReviewError:
         # Stream titles, archive names and filesystem names are untrusted.
-        def render(value: str | int) -> str:
+        def bounded(value: str | int) -> str | int:
             if isinstance(value, str) and len(value) > 256:
                 value = value[:120] + "...[truncated]..." + value[-112:]
-            return json.dumps(value, ensure_ascii=True)
+            return value
 
-        details = " ".join(f"{key}={render(value)}" for key, value in fields.items())
-        return ScannerReviewError(f"{self} | {details}", kind=self.kind, rule=self.rule)
+        fields = {key: bounded(value) for key, value in fields.items()}
+        details = " ".join(f"{key}={json.dumps(value, ensure_ascii=True)}" for key, value in fields.items())
+        review = self.review
+        if review is not None:
+            context = {key: value for key, value in fields.items() if key in {
+                "stage", "offset", "length", "stream_index", "attachment",
+                "archive_member", "extracted_bytes", "native_limit",
+            }}
+            if context:
+                review = {**review, **context, "images": [{**image, **context} for image in review["images"]]}
+        return ScannerReviewError(f"{self} | {details}", kind=self.kind, rule=self.rule, review=review)
+
+
+class _PendingReview:
+    """Retain a warning while scanning subsequent siblings. Never turn a partial scan into a pass."""
+
+    def __init__(self, file_type: str) -> None:
+        self.file_type = file_type
+        self.finding: ScannerReviewError | None = None
+
+    def add(self, finding: ScannerReviewError) -> None:
+        if finding.review is None:
+            if self.finding is None:
+                raise finding
+            self.block(f"Conflicting warning: {finding.rule[:256]}")
+            return
+        report = {**finding.review, "file_type": self.file_type}
+        if self.finding is not None:
+            report = jpeg_review.combine(self.finding.review, report)
+        self.finding = (self.finding or finding).with_review(report)
+        if report["threat"]:
+            raise self.finding
+
+    def block(self, issue: str, threat: str | None = None) -> None:
+        if self.finding is not None:
+            extra = jpeg_review.blocked(self.finding.rule, self.file_type, issue, threat=threat)
+            self.finding = self.finding.with_review(jpeg_review.combine(self.finding.review, extra))
+
+    def raise_if_pending(self, infected: bool = False, threat: str | None = None) -> None:
+        if self.finding is not None:
+            if infected:
+                self.block("Additional threat reported.", threat or "unknown")
+            raise self.finding
+
+    def incomplete(self, exc: Exception) -> None:
+        if self.finding is not None and self.finding is not exc and not isinstance(exc, ScanInterrupted):
+            self.block(f"Inspection did not finish ({type(exc).__name__}).")
+            raise self.finding from exc
 
 
 class ScannerLimitError(ScannerPolicyError):
@@ -251,17 +302,21 @@ def parse_scan_response(response: str) -> tuple[bool, str | None]:
         if normalized.startswith((
             "heuristics.encrypted.", "heuristics.broken.", "broken.executable", "broken.media",
         )):
+            canonical = jpeg_review.JPEG_RULES.get(normalized)
             if normalized.startswith("heuristics.encrypted."):
                 kind, reason = "scan_encrypted", "Encrypted content"
             elif normalized.startswith(("heuristics.broken.media", "broken.media")):
-                kind, reason = "scan_broken_media", "Malformed media"
-                if normalized == DUPLICATE_JFIF:
-                    reason = "Duplicate JFIF header in JPEG data"
+                kind = "scan_broken_media"
+                reason = jpeg_review.JPEG_REASONS[canonical] if canonical else "Malformed media"
             else:
                 kind, reason = "scan_broken_content", "Malformed content"
+            review = None
+            if canonical:
+                review = jpeg_review.blocked(normalized, "unknown", "Could not isolate the JPEG data.")
             raise ScannerReviewError(
                 f"{reason}. Review required. Malware status undetermined."
                 f" ClamAV rule={json.dumps(threat_name[:256], ensure_ascii=True)}", kind=kind, rule=normalized,
+                review=review,
             )
         return True, threat_name
     if response.endswith(" ERROR"):
@@ -644,13 +699,15 @@ class ScannerService:
                     )
                     scan_method = "clamd_native"
                 except ScannerReviewError as exc:
-                    finding = exc.with_context(stage="native")
-                    if exc.rule == DUPLICATE_JFIF:
+                    if exc.review is not None:
                         finding = self._locate_jpeg_review(
-                            finding, descriptor, path, expected, identity=identity, is_archive=is_archive,
-                            deadline=min(native_deadline, time.monotonic() + 30),
+                            exc, descriptor, path, expected, identity=identity, is_archive=is_archive,
+                            deadline=min(native_deadline, time.monotonic() + JPEG_REVIEW_TIMEOUT_SECONDS),
                             heartbeat=heartbeat, should_stop=should_stop,
                         )
+                    else:
+                        finding = exc.with_context(stage="native")
+                    self._verify_file_identity(descriptor, path, expected)
                     raise finding from exc
                 except ScannerLimitError as native_limit:
                     if not native_limit.can_use_media_fallback:
@@ -728,20 +785,83 @@ class ScannerService:
         finally:
             os.close(descriptor)
 
+    def _review_document(
+        self, original: ScannerReviewError, descriptor: int, *, deadline: float,
+        heartbeat: Callable[[], bool] | None, should_stop: Callable[[], bool] | None,
+    ) -> ScannerReviewError:
+        """Decode locally under limits, rescan original JPEG bytes without recursively inspecting."""
+        deadline = min(deadline, time.monotonic() + JPEG_REVIEW_TIMEOUT_SECONDS)
+        next_heartbeat = 0.0
+        threat = None
+
+        def check_active() -> None:
+            nonlocal next_heartbeat
+            if should_stop and should_stop():
+                raise ScanInterrupted("scan interrupted during JPEG diagnostics")
+            now = time.monotonic()
+            if now >= deadline:
+                raise ScannerPolicyError("JPEG diagnostics timed out")
+            if now >= next_heartbeat:
+                if heartbeat and not heartbeat():
+                    raise ScanInterrupted("scan lease was lost during JPEG diagnostics")
+                next_heartbeat = now + 5
+
+        def rescan(data: bytes) -> tuple[bool, str | None]:
+            nonlocal threat
+            check_active()
+            if not 0 < len(data) <= self.settings.scanner_max_file_bytes:
+                raise ScannerPolicyError("isolated image exceeds the native scan budget")
+            with tempfile.TemporaryFile() as target:
+                target.write(data)
+                target.flush()
+                raw = self._scan_descriptor_window(
+                    target.fileno(), offset=0, length=len(data), deadline=deadline,
+                    timeout_description="JPEG review deadline", heartbeat=heartbeat, should_stop=should_stop,
+                )
+            infected, name = parse_scan_response(raw.decode("utf-8", "replace"))
+            if infected:
+                threat = threat or name or "unknown"
+            return infected, name
+
+        try:
+            check_active()
+            document = inspect_document(
+                descriptor, scan_jpeg=rescan, deadline=deadline, check_active=check_active,
+            )
+            if not threat:
+                check_active()
+            report = jpeg_review.document_report(original.rule, document, threat=threat)
+        except ScanInterrupted:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            report = jpeg_review.blocked(
+                original.rule, "unknown", f"Document inspection incomplete ({type(exc).__name__}).",
+                threat=threat,
+            )
+        return original.with_review(report)
+
     def _locate_jpeg_review(
         self, original: ScannerReviewError, descriptor: int, path: str, expected: FileIdentity, *,
         identity: ScannerIdentity, is_archive: bool, deadline: float,
         heartbeat: Callable[[], bool] | None, should_stop: Callable[[], bool] | None,
     ) -> ScannerReviewError:
-        """Narrow a native INSTREAM warning. No outcome can clear the original hold."""
+        """An isolated matching warning can unlock manual review, never automatic promotion."""
+        file_type = "unknown"
+
+        def blocked(reason: str, threat: str | None = None) -> ScannerReviewError:
+            report = jpeg_review.blocked(original.rule, file_type, reason, threat=threat)
+            return original.with_review(report).with_context(stage="native", diagnostic=reason)
+
         try:
             header = os.pread(descriptor, 12, 0)
-            if is_archive and self.settings.archive_enabled:
+            if is_archive:
+                file_type = "archive"
                 infected, threat, _ = self._scan_archive_descriptor(
                     descriptor, path, expected, identity=identity, deadline=deadline,
                     heartbeat=heartbeat, should_stop=should_stop,
                 )
             elif header.startswith(b"\x1aE\xdf\xa3") or header[4:8] == b"ftyp":
+                file_type = "media"
                 probe = self._probe_large_media_descriptor(
                     descriptor, path, deadline=deadline, require_video=False,
                     heartbeat=heartbeat, should_stop=should_stop,
@@ -751,19 +871,23 @@ class ScannerService:
                     heartbeat=heartbeat, should_stop=should_stop,
                 )
             else:
-                return original
+                return self._review_document(
+                    original, descriptor, deadline=deadline, heartbeat=heartbeat, should_stop=should_stop,
+                ).with_context(stage="native")
         except ScanInterrupted:
             raise
         except ScannerReviewError as inner:
-            if inner.rule == original.rule:
+            if inner.rule == original.rule and inner.review is not None:
                 return inner.with_context(diagnostic="same rule reproduced inside native input")
-            return original.with_context(diagnostic="different inner warning", inner_rule=inner.rule)
+            conflict = blocked("different inner warning").with_context(inner_rule=inner.rule)
+            if inner.review:
+                return conflict.with_review(jpeg_review.combine(conflict.review, inner.review))
+            return conflict
         except (OSError, RuntimeError, ValueError) as exc:
-            # Never substitute a transient helper/daemon failure for a known hold.
-            return original.with_context(diagnostic="inner check incomplete", reason=type(exc).__name__)
+            return blocked(f"inner check incomplete ({type(exc).__name__})")
         if infected:
-            return original.with_context(diagnostic="additional threat reported", threat=threat or "unknown")
-        return original.with_context(diagnostic="no matching inner object identified")
+            return blocked("additional threat reported", threat or "unknown")
+        return blocked("no matching inner object identified")
 
     def _load_health(self) -> ScannerHealth:
         checked_at = datetime.utcnow()
@@ -931,6 +1055,7 @@ class ScannerService:
         timeout = self.settings.archive_scan_timeout_seconds
         deadline = min(deadline, time.monotonic() + timeout)
         next_heartbeat = 0.0
+        reviews = _PendingReview("archive")
 
         def check_active() -> None:
             nonlocal next_heartbeat
@@ -954,7 +1079,10 @@ class ScannerService:
                     _deadline=deadline, _allow_archives=False,
                 )
             except ScannerReviewError as exc:
-                raise exc.with_context(archive_member=name) from exc
+                # Let the bounded helper advance to the next member. Only the
+                # aggregate result after its complete manifest can leave here.
+                reviews.add(exc.with_context(archive_member=name))
+                return False, None, "held_for_review"
             except ScannerPolicyError as exc:
                 raise ScannerPolicyError(f"archive member {json.dumps(name)} could not be inspected: {exc}: {path}") from exc
             return result.infected, result.threat_name, result.scan_method
@@ -971,14 +1099,16 @@ class ScannerService:
                 check_active=check_active, scan_member=inspect_member,
                 scratch_dir=self.settings.archive_scratch_dir, mount_marker=self.settings.archive_scratch_mount_marker,
             )
-        except (ArchiveError, OSError) as exc:
-            raise ScannerPolicyError(f"archive inspection failed: {exc}: {path}") from exc
-        if self.settings.archive_scratch_dir:
-            try:
+            if self.settings.archive_scratch_dir:
                 require_archive_storage(self.settings.archive_scratch_dir, self.settings.archive_scratch_mount_marker)
-            except ArchiveError as exc:
-                raise ScannerPolicyError(f"archive inspection failed: {exc}: {path}") from exc
+        except (ArchiveError, OSError) as exc:
+            reviews.incomplete(exc)
+            raise ScannerPolicyError(f"archive inspection failed: {exc}: {path}") from exc
+        except RuntimeError as exc:
+            reviews.incomplete(exc)
+            raise
         self._verify_file_identity(descriptor, path, expected)
+        reviews.raise_if_pending(result[0], result[1])
         return result
 
     def _scan_large_media_descriptor(
@@ -1017,17 +1147,24 @@ class ScannerService:
             descriptor, path, deadline=deadline, heartbeat=heartbeat, should_stop=should_stop,
         )
         self._verify_file_identity(descriptor, path, expected)
-        infected, threat, attachment_output = self._scan_media_attachments(
-            descriptor, path, expected, probe, deadline=deadline,
-            heartbeat=heartbeat, should_stop=should_stop,
-        )
-        if infected:
-            return infected, threat, attachment_output
+        reviews = _PendingReview("media")
+        try:
+            infected, threat, attachment_output = self._scan_media_attachments(
+                descriptor, path, expected, probe, deadline=deadline,
+                heartbeat=heartbeat, should_stop=should_stop,
+            )
+        except ScannerReviewError as exc:
+            reviews.add(exc)
+            attachment_output = "attachments held for review"
+        else:
+            if infected:
+                return infected, threat, attachment_output
 
         cancellation = threading.Event()
         shared_heartbeat = self._shared_parallel_heartbeat(heartbeat)
         worker_count = min(max(self.settings.per_job_scan_workers, 1), len(ranges))
         outcomes: dict[int, _WindowScanOutcome] = {}
+        reviewed_ranges = 0
         infection: _WindowScanOutcome | None = None
         first_error: Exception | None = None
 
@@ -1058,6 +1195,10 @@ class ScannerService:
                 except _ParallelWindowCancelled:
                     continue
                 except Exception as exc:
+                    if isinstance(exc, ScannerReviewError) and exc.review is not None:
+                        reviews.add(exc)
+                        reviewed_ranges += 1
+                        continue
                     if first_error is None:
                         first_error = exc
                     cancellation.set()
@@ -1069,12 +1210,15 @@ class ScannerService:
 
         self._verify_file_identity(descriptor, path, expected)
         if infection is not None:
+            reviews.raise_if_pending(True, infection.threat_name)
             return True, infection.threat_name, "; ".join(infection.replies)[:MAX_REPLY_BYTES]
         if first_error is not None:
+            reviews.incomplete(first_error)
             raise first_error
-        if len(outcomes) != len(ranges):
+        if len(outcomes) + reviewed_ranges != len(ranges):
             raise ScanInterrupted("large-media scan ended before every byte range completed")
 
+        reviews.raise_if_pending()
         replies = [reply for index in sorted(outcomes) for reply in outcomes[index].replies]
         return False, None, (
             f"large-media format={probe.format_name} initial_windows={len(ranges)} "
@@ -1124,7 +1268,14 @@ class ScannerService:
         try:
             infected, threat_name = parse_scan_response(output)
         except ScannerReviewError as exc:
-            raise exc.with_context(stage="media_window", offset=offset, length=length) from exc
+            finding = exc
+            if exc.review is not None:
+                # Arbitrary byte ranges are not independently verifiable JPEGs.
+                # Attachment checks still run, but cannot clear a separate range warning.
+                finding = exc.with_review(jpeg_review.blocked(
+                    exc.rule, "media", f"Could not isolate the JPEG in byte range {offset}–{offset + length - 1}.",
+                ))
+            raise finding.with_context(stage="media_window", offset=offset, length=length) from exc
         except ScannerLimitError as exc:
             if not exc.can_subdivide:
                 raise ScannerPolicyError(
@@ -1146,27 +1297,30 @@ class ScannerService:
                 ) from exc
 
             child_replies = [f"{reply}; subdividing"]
+            reviews = _PendingReview("media")
             for child_offset, child_length in split:
-                child = self._scan_large_media_range(
-                    descriptor,
-                    path,
-                    expected,
-                    offset=child_offset,
-                    length=child_length,
-                    deadline=deadline,
-                    timeout=timeout,
-                    heartbeat=heartbeat,
-                    should_stop=should_stop,
-                    cancellation=cancellation,
-                )
+                try:
+                    child = self._scan_large_media_range(
+                        descriptor, path, expected, offset=child_offset, length=child_length,
+                        deadline=deadline, timeout=timeout, heartbeat=heartbeat,
+                        should_stop=should_stop, cancellation=cancellation,
+                    )
+                except ScannerReviewError as warning:
+                    reviews.add(warning)
+                    continue
+                except (OSError, RuntimeError) as error:
+                    reviews.incomplete(error)
+                    raise
                 child_replies.extend(child.replies)
                 if child.infected:
                     cancellation.set()
+                    reviews.raise_if_pending(True, child.threat_name)
                     return _WindowScanOutcome(
                         infected=True,
                         threat_name=child.threat_name,
                         replies=tuple(child_replies),
                     )
+            reviews.raise_if_pending()
             return _WindowScanOutcome(
                 infected=False,
                 threat_name=None,
@@ -1281,6 +1435,24 @@ class ScannerService:
         deadline: float, heartbeat: Callable[[], bool] | None,
         should_stop: Callable[[], bool] | None,
     ) -> tuple[bool, str | None, str]:
+        reviews = _PendingReview("media")
+        try:
+            result = self._inspect_media_attachments(
+                descriptor, path, expected, probe, deadline=deadline,
+                heartbeat=heartbeat, should_stop=should_stop, reviews=reviews,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            reviews.incomplete(exc)
+            raise
+        self._verify_file_identity(descriptor, path, expected)
+        reviews.raise_if_pending(result[0], result[1])
+        return result
+
+    def _inspect_media_attachments(
+        self, descriptor: int, path: str, expected: FileIdentity, probe: MediaProbe, *,
+        deadline: float, heartbeat: Callable[[], bool] | None,
+        should_stop: Callable[[], bool] | None, reviews: _PendingReview,
+    ) -> tuple[bool, str | None, str]:
         self._verify_file_identity(descriptor, path, expected)
         if not probe.attachments:
             return False, None, "attachments=0"
@@ -1349,10 +1521,16 @@ class ScannerService:
                         heartbeat=heartbeat, should_stop=should_stop,
                     )
                 except ScannerReviewError as exc:
-                    raise exc.with_context(
+                    finding = exc
+                    if exc.review is not None:
+                        finding = self._review_document(
+                            exc, target.fileno(), deadline=deadline, heartbeat=heartbeat, should_stop=should_stop,
+                        )
+                    reviews.add(finding.with_context(
                         stage="attachment", stream_index=attachment.index,
                         attachment=attachment.filename, extracted_bytes=size,
-                    ) from exc
+                    ))
+                    continue
                 except ScannerLimitError as exc:
                     raise ScannerLimitError(
                         f"{exc} | stage=\"attachment\" stream_index={attachment.index} "

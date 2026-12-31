@@ -253,6 +253,14 @@ window.TISettings = (() => {
   async function post(path, payload = {}) {
     return (await request(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)})).json();
   }
+  async function scanReview(jobId, action, payload) {
+    const authorized = token;
+    if (!authorized) throw new Error('Unlock administration in Settings to review a scan.');
+    const path = `/admin/jobs/${encodeURIComponent(jobId)}/review`;
+    const result = action ? await post(`${path}/${action}`, payload) : await (await request(path)).json();
+    if (token !== authorized) throw new Error('Administration locked.');
+    return result;
+  }
   async function refreshStatus() {
     controller = await (await request('/controller/status')).json();
     updateControls();
@@ -426,6 +434,9 @@ window.TISettings = (() => {
   return {filter, onOpen: () => refreshStatus().catch(showError),
     canRetryHook: () => Boolean(token) && !busy && controller.paused && controller.drained && !controller.restart_required,
     isAdmin: () => Boolean(token),
+    scanReview: jobId => scanReview(jobId),
+    rescanJob: (jobId, revision) => scanReview(jobId, 'rescan', {revision}),
+    approveJob: (jobId, revision, reason) => scanReview(jobId, 'approve', {revision, reason, confirm: true}),
     hookOutput: async jobId => {
       const authorized = token;
       if (!authorized) throw new Error('Unlock administration to view action output.');

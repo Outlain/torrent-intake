@@ -23,6 +23,8 @@ from pydantic import TypeAdapter
 from starlette.background import BackgroundTask
 from cryptography.exceptions import InvalidTag
 from .admin import Controller
+from . import reviews
+from .integrity import InventoryMismatch
 from .backup import MAX_BACKUP_BYTES, MAX_DATABASE_BYTES, create_backup, database_path, database_size_bytes
 from .config import Settings, get_settings, persist_settings
 from .restore import RestoreSettingsConflict, stage_restore
@@ -478,25 +480,69 @@ CLEARABLE_STATES = COMPLETED_STATES - {"infected_held"}
 JOB_LIST = TypeAdapter(list[JobOut])
 
 
+@app.get("/admin/jobs/{job_id}/review")
+def get_job_review(job_id: str, db: Session = Depends(get_db)):
+    try:
+        return reviews.review_report(db, job_id, paused=controller.paused)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="No review for this job.")
+    except (reviews.ReviewConflict, ValueError):
+        raise HTTPException(status_code=409, detail="Unable to verify review history.")
+
+
+def _decide_review(job_id: str, revision: str, approve: bool, reason: str, confirm: bool):
+    with SessionLocal() as db:
+        try:
+            return reviews.decide(db, service.scan_coordinator, job_id, revision,
+                                  approve=approve, reason=reason, confirm=confirm)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="No review for this job.")
+        except (reviews.ReviewConflict, InventoryMismatch) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except Exception:
+            logger.exception("Unable to validate review for job %s", job_id)
+            raise HTTPException(status_code=409, detail=(
+                "Cannot verify this job. Check scanner health, storage and the stopped, completed torrent in qBittorrent."
+            ))
+
+
+@app.post("/admin/jobs/{job_id}/review/{action}")
+async def decide_job_review(job_id: str, action: Literal["approve", "rescan"], request: Request):
+    payload = await _admin_json(request)
+    revision = payload.get("revision")
+    reason = payload.get("reason", "")
+    confirm = payload.get("confirm") is True
+    if not isinstance(revision, str) or not revision:
+        raise HTTPException(status_code=422, detail="A review revision is required.")
+    if action == "approve" and (not confirm or not isinstance(reason, str) or not 8 <= len(reason.strip()) <= 500):
+        raise HTTPException(status_code=422, detail="Confirm this exception and provide a reason of 8–500 characters.")
+    async with controller.operation_lock:
+        if controller.paused or controller.status()["restart_required"]:
+            raise HTTPException(status_code=409, detail="Resume Intake before handling a review.")
+        return await _finish_thread(_decide_review, job_id, revision, action == "approve", reason, confirm)
+
+
 @app.get("/jobs", response_model=list[JobOut])
 def list_jobs(
     request: Request, db: Session = Depends(get_db), *,
     limit: int | None = Query(None, ge=1, le=250), offset: int = Query(0, ge=0),
     sort: Literal["newest", "oldest"] = "newest",
-    view: Literal["all", "scan_queue", "scan_paused", "completed", "failed", "downloading"] = Query("all", alias="filter"),
+    view: Literal["all", "scan_queue", "scan_paused", "review_required", "completed", "failed", "downloading"] = Query("all", alias="filter"),
 ):
     # Keep the unpaged API for existing clients. The dashboard requests one
     # page, with filtering and sorting applied before loading the rows.
     scan_states = SCAN_QUEUE_STATES | SCAN_ACTION_STATES
     predicate = {
-        "all": true(), "scan_queue": Job.state.in_(scan_states),
+        "all": true(), "scan_queue": Job.state.in_(scan_states - {"review_required"}),
+        "review_required": Job.state == "review_required",
         "scan_paused": Job.state == "scan_paused", "completed": Job.state.in_(COMPLETED_STATES),
         "failed": Job.state == "error",
         "downloading": Job.state.not_in(scan_states | COMPLETED_STATES | {"error"}),
     }[view]
-    total, failed, clearable = db.execute(select(
+    total, failed, clearable, held = db.execute(select(
         func.count(Job.id).filter(predicate), func.count(Job.id).filter(Job.state == "error"),
         func.count(Job.id).filter(service._clearable_jobs(CLEARABLE_STATES)),
+        func.count(Job.id).filter(Job.state == "review_required"),
     )).one()
     order = (Job.created_at.desc(), Job.id.desc()) if sort == "newest" else (Job.created_at, Job.id)
     rows = db.scalars(select(Job).options(defer(Job.magnet_uri), defer(Job.hook_output))
@@ -505,9 +551,10 @@ def list_jobs(
     # Live qB stats can change without a database timestamp. Compare the
     # actual response, including counts, before suppressing its transfer.
     body = JOB_LIST.dump_json(JOB_LIST.validate_python(jobs))
-    tag = hashlib.sha256(f"{total}/{failed}/{clearable}/".encode() + body).hexdigest()
+    tag = hashlib.sha256(f"{total}/{failed}/{clearable}/{held}/".encode() + body).hexdigest()
     headers = {"ETag": f'"{tag}"', "Cache-Control": "private, no-cache",
-               "X-Total-Count": str(total), "X-Failed-Count": str(failed), "X-Clearable-Count": str(clearable)}
+               "X-Review-Count": str(held), "X-Total-Count": str(total),
+               "X-Failed-Count": str(failed), "X-Clearable-Count": str(clearable)}
     if request.headers.get("If-None-Match") == headers["ETag"]:
         return Response(status_code=304, headers=headers)
     return Response(body, headers=headers, media_type="application/json")

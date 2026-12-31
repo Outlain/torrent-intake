@@ -1,4 +1,4 @@
-"""Check the selected qB inventory and tie file bytes to clean checkpoints."""
+"""Check the selected qB inventory and tie file bytes to clean or explicitly approved checkpoints."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
@@ -55,7 +55,7 @@ def selected_files(torrent, root: Path, files: Iterable) -> dict[str, int]:
 
 
 def validate_selected_files(torrent, root: Path, files: Iterable, checkpoints: list[ScanFile]) -> None:
-    # Extra files on disk must also have clean checkpoints. Skipped/padding
+    # Extra files on disk must also have completed checkpoints. Skipped/padding
     # files are not required to exist, but they are scanned if actually present.
     expected = selected_files(torrent, root, files)
     scanned = {item.relative_path: item.size_bytes for item in checkpoints}
@@ -110,24 +110,28 @@ def content_digest(
 def verify_inventory(
     root: Path, actual: dict[str, FileIdentity], scanned: list[ScanFile], *,
     moved: bool, should_stop: Callable[[], bool] | None = None,
+    approved: frozenset[int] = frozenset(),
 ) -> None:
     if not actual or actual.keys() != {item.relative_path for item in scanned}:
-        raise InventoryMismatch("File paths no longer match the clean scan manifest")
+        raise InventoryMismatch("File paths no longer match the scan manifest")
     for item in scanned:
         if should_stop and should_stop():
             raise ScanInterrupted("Controller stopped during file integrity checks")
         name = item.relative_path
-        if item.status != "clean" or not item.content_sha256:
-            raise InventoryMismatch(f"No complete clean scan and digest for {name!r}. Rescan required.")
+        reviewed = item.status == "review" and item.id in approved
+        if (item.status != "clean" and not reviewed) or not item.content_sha256:
+            raise InventoryMismatch(f"Missing clean or approved checkpoint and digest for {name!r}. Rescan required.")
         current = actual[name]
         if current[2] != item.size_bytes:
-            raise InventoryMismatch(f"File size no longer matches the clean scan manifest: {name!r}")
-        if current == checkpoint_identity(item):
+            raise InventoryMismatch(f"File size no longer matches the scan manifest: {name!r}")
+        unchanged = current == checkpoint_identity(item)
+        if unchanged and not reviewed:
             continue
-        if not moved:
+        if not moved and not unchanged:
             raise InventoryMismatch(f"Staging file changed since scanning: {name!r}")
+        # Re-read exceptions even with matching metadata: approval binds bytes.
         # Rename can update ctime. A cross-filesystem move may change every
         # attribute. Only a digest of the complete file can confirm the bytes.
         path = root if name == "." else root / name
         if content_digest(path, current, should_stop=should_stop) != item.content_sha256:
-            raise InventoryMismatch(f"Contents differ from the clean scan manifest: {name!r}. Review required.")
+            raise InventoryMismatch(f"Contents differ from the scan manifest: {name!r}. Review required.")

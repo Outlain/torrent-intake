@@ -67,6 +67,7 @@ class JobFinalDestinationUpdate(BaseModel):
 
 class JobOut(BaseModel):
     id: str
+    review_status: str | None = None
     created_at: datetime
     updated_at: datetime
     torrent_file_name: str | None = None

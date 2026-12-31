@@ -210,7 +210,7 @@ keeps deletion pending. Provision a marker on each NAS for new jobs.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TI_POST_PROMOTION_COPY_ENABLED` | `false` | Built-in copy after a new verified clean promotion. Editable after the UI's advanced unlock; no script needed. Existing done jobs are not replayed automatically. |
+| `TI_POST_PROMOTION_COPY_ENABLED` | `false` | Built-in copy after a new verified promotion, including an approved JPEG exception. Editable after the UI's advanced unlock. Existing done jobs are not replayed automatically. |
 | `TI_POST_PROMOTION_COPY_RULES` | `[]` | Up to 32 `{source, destination, enabled}` rules. Match final parent by path boundary; longest enabled source wins. No match means no copy. Advanced UI editable. |
 | `TI_POST_PROMOTION_COPY_DESTINATION` | unset | Legacy compatibility value, ignored for new jobs. Previously queued copies retain their pinned destination and legacy layout. |
 | `TI_POST_PROMOTION_ENABLED` | `false` | Alternative custom-script action. Cannot be enabled together with built-in copying. |
@@ -334,6 +334,42 @@ application policy is preserved during migration.
 ClamAV review holds appear in **Activity / Error** without a debug setting.
 See [diagnosing a review hold](README.md#diagnosing-a-clamav-review-hold)
 for the file, attachment, archive member and media window fields.
+
+### JPEG review limits
+
+[Manual JPEG review](README.md#manual-jpeg-review) uses the existing local
+administrator token. It requires no new environment variables, mounts or
+sidecar settings. Keep Intake running and the completed torrent paused in
+staging. To get a report for an older **Failed** job, select it and use
+**Retry Failed Selected**. For an existing **Review required** job, choose
+**Review → Rescan job** to repeat the entire scan.
+
+The Python image includes Pillow and pikepdf. A short-lived helper checks
+the JPEG data and supported PDF structures. Intake sends the original JPEG
+bytes to ClamD. The following limits are fixed. Shorter scan deadlines and
+stricter media, archive or native stream limits still apply.
+
+| Check | Maximum |
+| --- | --- |
+| Native JPEG investigation or individual document inspection | 240 seconds within the enclosing scan deadline |
+| PDF input | 512 MiB, 2,048 pages, 50,000 objects |
+| JPEG data in one document | 2,048 images, 256 MiB and 2 billion pixels in total |
+| One JPEG, including a standalone file | 16 MiB and 32 million pixels |
+| PDF page references to images | 32,768 |
+| Linux helper address space | 512 MiB |
+
+Only supported PDF image objects with a single `DCTDecode` filter and
+verified page references qualify. Encryption, scripts, actions, external
+links, embedded files, interactive forms, inline images, unsupported filters
+and additional PDF parser or decoder warnings block approval. For example,
+a PDF with `SpuriousBytesBeforeSegment` may trigger an independent decoding
+warning. The report can identify the page and image while still showing
+**Incomplete**. Exceeded limits, failure to reproduce the same warning
+on an isolated JPEG and malware detections all prevent approval.
+
+Intake stores reports, decisions and reasons with the job in SQLite and
+encrypted backups. Review events use the existing `TI_EVENT_DIR`. Keep
+diagnostics and the data volume private.
 
 ### Scheduling, retries and actions
 

@@ -62,6 +62,9 @@ class AdditiveMigrationTests(unittest.TestCase):
                 ).scalar_one()
             self.assertEqual(custom_tags_json, "[]")
             with engine.connect() as connection:
+                self.assertIsNone(connection.execute(text(
+                    "SELECT review_status FROM jobs WHERE id='legacy-job'"
+                )).scalar_one())
                 self.assertEqual(connection.execute(text(
                     "SELECT nas_staging_id,nas_staging_path,hook_status,hook_attempts FROM jobs WHERE id='legacy-job'"
                 )).one(), (None, None, None, 0))

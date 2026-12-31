@@ -64,6 +64,24 @@ class JobsDashboardTests(unittest.TestCase):
         self.assertEqual((counts.status_code, counts.headers["X-Clearable-Count"]), (200, "2"))
         self.assertEqual(len(json.loads(self.page(limit=None).body)), 6)
 
+    def test_reviews_have_their_own_filter_and_global_count_without_leaking_reports(self):
+        first = self.page("scan_queue")
+        job = make_job("held", "review_required")
+        job.review_status = "required"
+        run = ScanRun(job_id="held", verdict="review", review_history='[{"reason":"private admin note"}]')
+        self.db.add_all([job, run])
+        self.db.commit()
+        updated = self.page("scan_queue", tag=first.headers["ETag"])
+        self.assertEqual((updated.status_code, updated.headers["X-Review-Count"]), (200, "1"))
+        self.assertEqual(updated.headers["X-Total-Count"], "2")
+        self.assertEqual(self.page("downloading").headers["X-Total-Count"], "0")
+        response = self.page("review_required")
+        row, = json.loads(response.body)
+        self.assertEqual((row["id"], row["review_status"]), ("held", "required"))
+        self.assertIn("Review required", row["activity_summary"])
+        self.assertNotIn(b"private admin note", response.body)
+        self.assertEqual(self.page("failed").headers["X-Total-Count"], "1")
+
     def test_old_holds_use_saved_filename_without_rewriting_the_job(self):
         original = "Scanner safety check blocked promotion: Heuristics.Broken.Media.JPEG.JFIFdupAppMarker"
         self.db.get(Job, "2").last_error = original

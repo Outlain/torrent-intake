@@ -871,7 +871,7 @@
       color: var(--danger);
     }
 
-    .final-destination-dialog {
+    .final-destination-dialog, .scan-review-dialog {
       width: min(640px, calc(100vw - 24px));
       max-height: 90vh;
       padding: 0;
@@ -882,7 +882,7 @@
       overflow-y: auto;
     }
 
-    .final-destination-dialog::backdrop {
+    .final-destination-dialog::backdrop, .scan-review-dialog::backdrop {
       background: rgba(4, 8, 13, 0.72);
       backdrop-filter: blur(10px);
     }
@@ -890,6 +890,63 @@
     .final-destination-dialog .bulk-dialog-copy {
       overflow-wrap: anywhere;
     }
+
+    .scan-review-dialog {
+      width: min(760px, calc(100vw - 24px));
+      overflow-wrap: anywhere;
+      line-height: 1.5;
+      overscroll-behavior: contain;
+    }
+
+    .scan-review-dialog .bulk-dialog-head {
+      position: sticky;
+      top: 0;
+      background: var(--surface-strong);
+      z-index: 1;
+    }
+
+    .scan-review-dialog :is(h2, h3, h4, p, ul) {
+      margin: 0;
+    }
+
+    .scan-review-dialog :is(h3, h4) {
+      font-size: 1rem;
+    }
+
+    .scan-review-dialog ul {
+      padding-inline-start: 1.2rem;
+    }
+
+    .scan-review-dialog section {
+      display: grid;
+      gap: 8px;
+      grid-template-columns: minmax(0, 1fr);
+      padding: 14px;
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.035);
+    }
+
+    .scan-review-dialog .bulk-dialog-controls {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .scan-review-dialog .bulk-toggle {
+      border-radius: 14px;
+      justify-content: flex-start;
+    }
+
+    .scan-review-dialog .bulk-toggle input {
+      flex-shrink: 0;
+    }
+
+    .scan-review-dialog [hidden] { display: none; }
+    .scan-review-dialog textarea { min-height: 6rem; }
+    .scan-review-dialog summary { cursor: pointer; }
+    .scan-review-dialog .mono { white-space: pre-wrap; unicode-bidi: plaintext; }
+    .scan-review-dialog .muted { color: var(--muted); }
+    .cell-state [data-review-job] { display: block; margin-top: 8px; }
+    .cell-last-error.activity-review { color: var(--warning); }
 
     .edit-final-destination {
       margin-top: 8px;
@@ -1327,7 +1384,9 @@
 
     .state-pill[data-state="waiting_for_local_space"],
     .state-pill[data-state="waiting_for_nas"],
-    .state-pill[data-state="scan_paused"] {
+    .state-pill[data-state="scan_paused"],
+    .state-pill[data-state="review_required"],
+    .button-secondary.review-action {
       background: rgba(233, 178, 77, 0.14);
       color: var(--warning);
     }
@@ -1782,12 +1841,48 @@
       </form>
     </dialog>
 
+    <dialog id="scan-review-dialog" class="scan-review-dialog" aria-labelledby="scan-review-title" aria-describedby="scan-review-job">
+      <div class="bulk-dialog-head">
+        <h2 id="scan-review-title" class="bulk-dialog-title">Scan review</h2>
+        <button id="review-close" class="button-secondary bulk-dialog-close" type="button" aria-label="Close scan review" autofocus>×</button>
+      </div>
+      <div class="bulk-dialog-controls">
+        <p id="scan-review-job" class="mono"></p>
+        <div id="review-report" class="field"></div>
+        <div id="review-guidance" class="settings-callout" hidden>
+          Keep this torrent paused in qBittorrent and leave Intake running. If you suspect damaged data, you can use
+          <strong>Force recheck</strong> in qBittorrent first. Wait for it to finish and pause the torrent again before rescanning.
+          A recheck verifies torrent data only. It cannot establish that a file is safe.
+        </div>
+        <section id="review-decision" hidden aria-labelledby="review-decision-title">
+          <h3 id="review-decision-title">Approve this job only</h3>
+          <p>Automated checks can miss threats. Approval accepts the remaining risk. After verification, normal promotion and seeding can resume, including any configured copy or script.</p>
+          <label class="field">
+            <span>Reason for approval (8–500 characters, saved in history)</span>
+            <textarea id="review-reason" rows="3" minlength="8" maxlength="500" autocomplete="off" required></textarea>
+          </label>
+          <label class="bulk-toggle">
+            <input id="review-confirm" type="checkbox">
+            <span>I reviewed every flagged file and accept the risk of promoting this job.</span>
+          </label>
+        </section>
+        <p id="review-status" class="bulk-dialog-status" role="status" aria-live="polite"></p>
+      </div>
+      <div class="bulk-dialog-actions">
+        <button id="review-hold" type="button" class="button-secondary">Close</button>
+        <button id="review-refresh" type="button" class="button-secondary">Reload report</button>
+        <button id="review-rescan" type="button" class="button-secondary" hidden>Rescan job</button>
+        <button id="review-approve" type="button" class="button-primary" hidden disabled>Approve this job</button>
+      </div>
+    </dialog>
+
     <div class="panel jobs-panel">
         <div class="jobs-head">
           <div>
             <h2 class="jobs-title">Recent Jobs</h2>
             <div class="jobs-meta" id="jobs-meta">Loading jobs…</div>
           </div>
+          <button type="button" id="review-count" class="button-secondary review-action" aria-controls="jobs-tbody" disabled>Awaiting review · …</button>
         </div>
 
         <div class="jobs-toolbar">
@@ -1811,6 +1906,7 @@
                   <option value="downloading">Downloads</option>
                   <option value="scan_queue">Scan queue</option>
                   <option value="scan_paused">Paused scans</option>
+                  <option value="review_required">Review required</option>
                   <option value="failed">Failed</option>
                   <option value="completed">Completed</option>
                 </select>
@@ -1949,6 +2045,17 @@
     const selectAllJobsCheckbox = document.getElementById('select-all-jobs');
     const jobsSortSelect = document.getElementById('jobs-sort-select');
     const jobsFilterSelect = document.getElementById('jobs-filter-select');
+    const reviewCount = document.getElementById('review-count');
+    const reviewDialog = document.getElementById('scan-review-dialog');
+    const reviewReport = document.getElementById('review-report');
+    const reviewStatus = document.getElementById('review-status');
+    const reviewReason = document.getElementById('review-reason');
+    const reviewConfirm = document.getElementById('review-confirm');
+    const reviewApprove = document.getElementById('review-approve');
+    const reviewRescan = document.getElementById('review-rescan');
+    const reviewHold = document.getElementById('review-hold');
+    const reviewClose = document.getElementById('review-close');
+    const reviewRefresh = document.getElementById('review-refresh');
     const retrySelectedButton = document.getElementById('retry-selected-button');
     const moveSelectedToNasButton = document.getElementById('move-selected-to-nas-button');
     const retryFailedButton = document.getElementById('retry-failed-button');
@@ -2002,6 +2109,7 @@
     let jobsSortOrder = 'newest';
     let jobsFilter = 'all';
     let jobsRequest = null, jobsETag = null;
+    let pendingReview = null, currentReview = null;
     let deferredSelection = false;
     let scannerRequest = 0;
     let currentScannerStatus = null;
@@ -2041,6 +2149,9 @@
       document.body.classList.remove('settings-open');
       if (settingsReturnFocus instanceof HTMLElement) settingsReturnFocus.focus();
       settingsReturnFocus = null;
+      const job = pendingReview;
+      pendingReview = null;
+      if (job && window.TISettings.isAdmin()) openScanReview(job);
     }
 
     function normalizedDefaultPrefix(prefix) {
@@ -2858,7 +2969,8 @@
       return td;
     }
 
-    function createStateCell(state) {
+    function createStateCell(job) {
+      const {state} = job;
       const td = document.createElement('td');
       td.className = 'cell-state';
       const pill = document.createElement('span');
@@ -2866,6 +2978,18 @@
       pill.dataset.state = state || '';
       pill.textContent = state === 'waiting_for_nas' ? 'Waiting for NAS mount' : formatFallback(state).replaceAll('_', ' ');
       td.appendChild(pill);
+      if (state === 'review_required' || job.review_status) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'button-secondary toolbar-button review-action';
+        button.dataset.reviewJob = job.id;
+        button.setAttribute('aria-haspopup', 'dialog');
+        button.setAttribute('aria-controls', 'scan-review-dialog');
+        button.textContent = job.review_status === 'approved' ? 'Approved · History'
+          : job.review_status === 'history' ? 'Review history' : 'Review';
+        button.setAttribute('aria-label', `${button.textContent} for job ${job.id}`);
+        td.append(button);
+      }
       return td;
     }
 
@@ -2997,7 +3121,8 @@
       setText(td.firstElementChild, error || job.activity_summary || '-');
       const button = td.querySelector('.copy-error');
       if (button.hidden !== !job.last_error) button.hidden = !job.last_error;
-      td.classList.toggle('activity-error', Boolean(job.last_error));
+      td.classList.toggle('activity-error', Boolean(job.last_error) && job.state !== 'review_required');
+      td.classList.toggle('activity-review', job.state === 'review_required');
       td.classList.toggle('activity-detail', !job.last_error && Boolean(job.activity_summary));
       const key = JSON.stringify([job.hook_status, job.hook_kind, job.hook_error, job.hook_exit_code,
         job.hook_copy_relative_path, job.hook_copy_source_root, job.hook_destination, job.hook_attempts]);
@@ -3131,6 +3256,209 @@
       }
     }
 
+    // Job polling never rewrites an open report, a reason draft or a text
+    // selection. Each explicit decision refers to the exact revision shown.
+    function reviewLine(parent, tag, text, className = '') {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      node.textContent = text;
+      parent.append(node);
+      return node;
+    }
+
+    function reviewLocation(item) {
+      return [
+        item.archive_member && `Archive member ${item.archive_member}`,
+        item.attachment && `Attachment ${item.attachment}`,
+        item.stream_index != null && `Stream ${item.stream_index}`,
+        item.offset != null && `Byte offset ${item.offset}`,
+        item.length != null && `Length ${formatBytes(item.length)}`,
+        item.page_count != null && `${item.page_count} pages`,
+        item.object_count != null && `${item.object_count} objects`,
+        item.image_count != null && `${item.image_count} images checked`,
+      ].filter(Boolean).join(' · ');
+    }
+
+    function showReviewFile(parent, file) {
+      const section = reviewLine(parent, 'section', '');
+      reviewLine(section, 'h4', file.path, 'mono');
+      const checks = !file.complete ? 'Incomplete' : file.eligible ? 'Eligible for review' : 'Blocked';
+      reviewLine(section, 'p', `${(file.file_type || 'unknown').toUpperCase()} · ${formatBytes(file.size_bytes)} · Automated checks — ${checks}`);
+      if (file.message) reviewLine(section, 'p', file.message);
+      if (file.rule) reviewLine(section, 'p', file.rule, 'mono');
+      if (file.threat) reviewLine(section, 'p', `Threat detected — ${file.threat}`);
+      if (file.engine || file.definitions) reviewLine(section, 'p',
+        `ClamAV ${file.engine || 'unknown'} · Definitions ${file.definitions || 'unknown'}`, 'muted');
+      const location = reviewLocation(file);
+      if (location) reviewLine(section, 'p', location, 'mono');
+      if (file.issues?.length) {
+        const list = reviewLine(section, 'ul', '');
+        for (const issue of file.issues) reviewLine(list, 'li', issue);
+      }
+      if (file.images?.length) {
+        const details = reviewLine(section, 'details', '');
+        reviewLine(details, 'summary', `Flagged images (${file.images.length})`);
+        details.open = true;
+        const list = reviewLine(details, 'ul', '');
+        for (const image of file.images) {
+          const parts = [
+            reviewLocation(image),
+            image.pages?.length && `PDF pages ${image.pages.join(', ')}`,
+            image.object_id != null && `Object ${image.object_id}`,
+            image.width && image.height && `${image.width} × ${image.height} px`,
+            image.size_bytes != null && formatBytes(image.size_bytes),
+            image.rule,
+            image.threat && `Threat detected — ${image.threat}`,
+          ];
+          reviewLine(list, 'li', parts.filter(Boolean).join(' · '), 'mono');
+        }
+      }
+      reviewLine(section, 'p', `SHA-256 ${file.sha256 || 'unavailable'}`, 'mono muted');
+    }
+
+    function showReviewReport(report) {
+      const {counts, files, blockers, history} = report;
+      const body = document.createDocumentFragment();
+      reviewLine(body, 'p', `State — ${report.state.replaceAll('_', ' ')} · Destination — ${report.destination || 'unavailable'}`, 'mono');
+      reviewLine(body, 'p', `${counts.total} files · ${counts.clean} clean · ${counts.review} flagged · ${counts.infected} infected · ${counts.pending} pending`);
+      if (blockers.length) {
+        const list = reviewLine(body, 'ul', '');
+        for (const blocker of blockers) reviewLine(list, 'li', blocker);
+      }
+      if (files.length) {
+        reviewLine(body, 'h3', 'Flagged files');
+        reviewLine(body, 'p', 'Intake inspects the file and checks isolated JPEG data with ClamAV. A repeat of the same warning still requires a decision. Incomplete checks or other findings prevent approval.', 'muted');
+        for (const file of files) showReviewFile(body, file);
+      }
+      if (history.length) {
+        reviewLine(body, 'h3', 'Review history');
+        const list = reviewLine(body, 'ul', '');
+        for (const entry of history) {
+          const item = reviewLine(list, 'li', [entry.at, entry.action, entry.actor, entry.reason].filter(Boolean).join(' · '));
+          if (entry.findings?.length) {
+            const details = reviewLine(item, 'details', '');
+            reviewLine(details, 'summary', `Recorded findings (${entry.findings.length})`);
+            if (entry.destination) reviewLine(details, 'p', `Destination — ${entry.destination}`, 'mono');
+            for (const finding of entry.findings) {
+              reviewLine(details, 'p', [finding.path, finding.rule, finding.sha256].filter(Boolean).join(' · '), 'mono');
+            }
+          }
+        }
+      }
+      reviewReport.replaceChildren(body);
+    }
+
+    function updateReviewControls() {
+      if (!currentReview) return;
+      const {report, loading, sending, stale} = currentReview;
+      const held = report?.state === 'review_required';
+      const canAct = held && report.revision && !stale && window.TISettings.isAdmin();
+      const counts = report?.counts;
+      const canApprove = canAct && report.eligible === true && !report.blockers.length &&
+        counts.pending === 0 && counts.infected === 0 && counts.review > 0 &&
+        counts.review === report.files.length && counts.clean + counts.review === counts.total &&
+        report.files.every(file => file.complete && file.eligible && !file.threat && !file.images?.some(image => image.threat));
+      const length = reviewReason.value.trim().length;
+      reviewHold.textContent = held ? 'Keep on hold' : 'Close';
+      reviewHold.disabled = reviewClose.disabled = sending;
+      reviewRefresh.disabled = sending || loading;
+      reviewRescan.hidden = document.getElementById('review-guidance').hidden = !held;
+      reviewRescan.disabled = !canAct || sending;
+      document.getElementById('review-decision').hidden = reviewApprove.hidden = !canApprove;
+      reviewReason.disabled = reviewConfirm.disabled = sending;
+      reviewApprove.disabled = !canApprove || sending || !reviewConfirm.checked || length < 8 || length > 500;
+    }
+
+    async function openScanReview(job) {
+      if (!window.TISettings.isAdmin()) {
+        pendingReview = job;
+        openSettingsDialog();
+        setText(document.getElementById('admin-result'), 'Unlock administration and close Settings to open this scan review.');
+        settingsDrawer.scrollTop = 0;
+        requestAnimationFrame(() => document.getElementById('admin-token-input').focus());
+        return;
+      }
+      const review = {job, loading: true, sending: false};
+      currentReview = review;
+      reviewReason.value = '';
+      reviewConfirm.checked = false;
+      reviewReport.replaceChildren();
+      setText(document.getElementById('scan-review-job'), `${job.torrent_name || job.torrent_file_name || 'Torrent'} · Job ${job.id}`);
+      setText(reviewStatus, 'Loading scan report…');
+      reviewStatus.classList.remove('error');
+      updateReviewControls();
+      if (!reviewDialog.open) reviewDialog.showModal();
+      reviewDialog.scrollTop = 0;
+      try {
+        const report = await window.TISettings.scanReview(job.id);
+        if (currentReview !== review || !reviewDialog.open) return;
+        if (report.job_id !== job.id) throw new Error('This report is for another job.');
+        showReviewReport(report);
+        review.report = report;
+        setText(reviewStatus, report.state === 'review_required' && !report.eligible
+          ? 'Approval unavailable. Check the reported issues and rescan if needed.' : '');
+      } catch (error) {
+        if (currentReview !== review) return;
+        setText(reviewStatus, error.message);
+        reviewStatus.classList.add('error');
+      } finally {
+        review.loading = false;
+        if (currentReview === review) updateReviewControls();
+      }
+    }
+
+    async function submitReview(approve) {
+      const review = currentReview;
+      if (!review || review.sending || (approve ? reviewApprove : reviewRescan).disabled) return;
+      const {job, report} = review;
+      const warning = approve
+        ? `Approve job ${job.id} despite the scan warnings? After verification, this allows promotion, seeding and configured post-promotion actions.`
+        : `Request a fresh scan of job ${job.id}? The current findings will be rechecked without approving them.`;
+      if (!confirm(warning)) return;
+      review.sending = true;
+      updateReviewControls();
+      setText(reviewStatus, 'Submitting request…');
+      try {
+        const response = approve
+          ? await window.TISettings.approveJob(job.id, report.revision, reviewReason.value.trim())
+          : await window.TISettings.rescanJob(job.id, report.revision);
+        reviewDialog.close();
+        flashJobsToolbarStatus(response.message || 'Request accepted.');
+        loadJobs();
+        loadScannerStatus();
+      } catch (error) {
+        // A timed-out request may already have succeeded. Require fresh
+        // evidence and a new confirmation before accepting another decision.
+        review.sending = false;
+        review.stale = true;
+        reviewConfirm.checked = false;
+        updateReviewControls();
+        setText(reviewStatus, `${error.message} Reload the report before trying again.`);
+        reviewStatus.classList.add('error');
+      }
+    }
+
+    reviewReason.addEventListener('input', updateReviewControls);
+    reviewConfirm.addEventListener('change', updateReviewControls);
+    reviewApprove.addEventListener('click', () => submitReview(true));
+    reviewRescan.addEventListener('click', () => submitReview(false));
+    reviewClose.addEventListener('click', () => reviewDialog.close());
+    reviewHold.addEventListener('click', () => reviewDialog.close());
+    reviewRefresh.addEventListener('click', () => openScanReview(currentReview.job));
+    reviewDialog.addEventListener('cancel', event => {
+      if (currentReview?.sending) event.preventDefault();
+    });
+    reviewDialog.addEventListener('close', () => {
+      if (reviewDialog.open) return;
+      currentReview = null;
+      reviewReason.value = '';
+      reviewConfirm.checked = false;
+      reviewReport.replaceChildren();
+      reviewStatus.textContent = '';
+      document.getElementById('scan-review-job').textContent = '';
+      if (document.activeElement === document.body) reviewCount.focus({preventScroll: true});
+    });
+
     function countSelectedEligibleJobs(jobs) {
       const retryEligible = jobs.filter((job) => selectedJobIds.has(job.id) && job.state === 'error').length;
       const retryIneligibleSelected = jobs.filter((job) => selectedJobIds.has(job.id) && job.state !== 'error').length;
@@ -3188,7 +3516,7 @@
 
       if (selectedVisibleCount === 0) {
         if (!jobsToolbarFlashTimer) {
-          setJobsToolbarStatus(`${displayedJobs.length} jobs shown. Selected actions apply to this page. Clearing completed jobs keeps held infections and unresolved actions.`);
+          setJobsToolbarStatus(`${displayedJobs.length} jobs shown. Selected actions apply to this page. Clearing jobs keeps review history, held infections and unresolved actions.`);
         }
         return;
       }
@@ -3232,7 +3560,7 @@
       }
       const name = job.torrent_name || job.torrent_file_name;
       syncCell(2, [name], () => createCell(name, 'cell-name'));
-      syncCell(3, [job.state], () => createStateCell(job.state));
+      syncCell(3, [job.state, job.review_status], () => createStateCell(job));
       syncCell(4, [job.final_parent, job.can_edit_final_destination, job.can_edit_final_destination && name],
         () => createFinalParentCell(job));
       syncCell(5, [job.staging_actual || job.staging_preference, job.nas_staging_id, job.nas_staging_label, job.nas_staging_path],
@@ -3397,6 +3725,8 @@
         }
         failedJobs = Number(response.headers.get('X-Failed-Count'));
         clearableJobs = Number(response.headers.get('X-Clearable-Count'));
+        setText(reviewCount, `Awaiting review · ${Number(response.headers.get('X-Review-Count'))}`);
+        setDisabled(reviewCount, false);
         latestJobs = page;
         renderJobs();
         setText(jobsRange, total ? `${jobsOffset + 1}–${jobsOffset + page.length} of ${total}` : '0 jobs');
@@ -3677,9 +4007,17 @@
       jobsSortOrder = jobsSortSelect.value;
       goToPage(0);
     });
-    jobsFilterSelect.addEventListener('change', () => {
+    function applyJobsFilter() {
       jobsFilter = jobsFilterSelect.value;
       goToPage(0);
+      if (jobsFilter === 'review_required') {
+        jobsScroll.querySelector('th.cell-state').scrollIntoView({block: 'nearest', inline: 'nearest'});
+      }
+    }
+    jobsFilterSelect.addEventListener('change', applyJobsFilter);
+    reviewCount.addEventListener('click', () => {
+      jobsFilterSelect.value = 'review_required';
+      applyJobsFilter();
     });
     selectAllJobsCheckbox.addEventListener('change', () => {
       const displayedJobs = latestJobs;
@@ -3705,6 +4043,11 @@
     jobsTbody.addEventListener('click', event => {
       const button = event.target.closest('[data-edit-final-destination]');
       if (button && jobsTbody.contains(button)) openFinalDestination(button);
+      const review = event.target.closest('[data-review-job]');
+      if (review && jobsTbody.contains(review)) {
+        const job = latestJobs.find(item => item.id === review.dataset.reviewJob);
+        if (job) openScanReview(job);
+      }
     });
     retrySelectedButton.addEventListener('click', () => {
       const jobIds = getSelectedJobIds();
@@ -3765,21 +4108,21 @@
       runBulkAction({
         url: '/jobs/bulk-delete',
         payload: { job_ids: jobIds },
-        confirmMessage: 'Forget selected jobs from Intake tracking only? This will not delete, stop, pause, or remove torrents in qBittorrent.',
+        confirmMessage: 'Forget selected jobs, including saved diagnostics and any review history? This will not delete, stop, pause, or remove torrents in qBittorrent.',
         label: 'Forget selected',
       });
     });
     clearCompletedButton.addEventListener('click', () => {
       runBulkAction({
         url: '/jobs/clear-completed',
-        confirmMessage: `Clear ${clearableJobs} completed jobs across all pages and views? Held infections and unresolved copy or script actions will stay in history. Files and torrents are unchanged.`,
+        confirmMessage: `Clear ${clearableJobs} completed jobs across all pages and views? Held infections, jobs with reviews and unresolved copy or script actions will stay in history. Files and torrents are unchanged.`,
         label: 'Clear completed',
       });
     });
     clearFailedButton.addEventListener('click', () => {
       runBulkAction({
         url: '/jobs/clear-failed',
-        confirmMessage: `Clear ${failedJobs} failed jobs across all pages and views? This removes saved diagnostics and retry options. Files and torrents are unchanged.`,
+        confirmMessage: 'Clear failed jobs across all pages and views? Jobs with reviews stay in history. Other failed jobs lose their saved diagnostics and retry options. Files and torrents are unchanged.',
         label: 'Clear failed',
       });
     });

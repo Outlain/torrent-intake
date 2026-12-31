@@ -51,6 +51,7 @@ class Base(DeclarativeBase):
 
 SCHEMA_ADDITIONS: dict[str, dict[str, str]] = {
     "jobs": {
+        "review_status": "VARCHAR(16)",
         "quarantine_path": "TEXT",
         "custom_tags_json": "TEXT NOT NULL DEFAULT '[]'",
         "torrent_file_name": "TEXT",
@@ -74,6 +75,8 @@ SCHEMA_ADDITIONS: dict[str, dict[str, str]] = {
         "hook_exit_code": "INTEGER",
     },
     "scan_runs": {
+        "review_id": "VARCHAR(32)",
+        "review_history": "TEXT",
         "current_file_started_at": "DATETIME",
         "engine_version": "VARCHAR(128)",
         "database_version": "VARCHAR(64)",
@@ -81,6 +84,7 @@ SCHEMA_ADDITIONS: dict[str, dict[str, str]] = {
         "policy_version": "VARCHAR(128)",
     },
     "scan_files": {
+        "review_json": "TEXT",
         "ctime_ns": "INTEGER",
         "device": "INTEGER",
         "inode": "INTEGER",
