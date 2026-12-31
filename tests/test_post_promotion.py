@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sys
 import tempfile
@@ -16,7 +18,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base
-from app.models import Job, ScanFile
+from app.models import Job, ScanFile, ScanRun
 from app.post_promotion import OUTPUT_LIMIT_BYTES, PostPromotionRunner, queue_promotion_hook
 from app.service import JobService
 
@@ -59,7 +61,10 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
             hash="a" * 40, tags="torrent_intake, ti_job_hook-job", progress=1.0,
             amount_left=0, state="uploading", save_path=str(self.final), content_path=str(self.source),
         )
-        self.qbt = SimpleNamespace(get_torrent=lambda _hash: self.torrent)
+        self.qbt = SimpleNamespace(
+            get_torrent=lambda _hash: self.torrent,
+            get_files=lambda _hash: [dict(name=f"{self.source.name}/video.mkv", size=11, priority=1)],
+        )
         self.runner = PostPromotionRunner(settings=self.settings, qbt=self.qbt, session_factory=self.sessions)
         self.root_patch = patch("app.post_promotion.HOOK_ROOT", self.hooks)
         self.root_patch.start()
@@ -89,8 +94,11 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
                 if due:
                     job.hook_due_at = datetime.utcnow() - timedelta(seconds=1)
             db.add(job)
+            db.add(ScanRun(job_id=job.id, root_path="/staging/original", verdict="clean",
+                           total_files=1, completed_files=1, total_bytes=11, completed_bytes=11))
             db.add(ScanFile(
                 job_id=job.id, relative_path="video.mkv", size_bytes=11, mtime_ns=0, status="clean",
+                ctime_ns=0, device=1, inode=2, content_sha256=hashlib.sha256(b"clean media").hexdigest(),
             ))
             db.commit()
             return job.id
@@ -445,6 +453,25 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runner.claim_next())
         self.assertIn("path changed", self.record().hook_error)
 
+    def test_same_length_edit_is_rejected_before_copy(self) -> None:
+        self.enable_copy()
+        self.job()
+        (self.source / "video.mkv").write_bytes(b"other media")
+        self.assertIsNone(self.runner.claim_next())
+        self.assertIn("Contents differ", self.record().hook_error)
+        self.assertEqual(self.record().hook_status, "failed")
+        self.assertEqual(self.record().hook_attempts, 0)
+
+    def test_interrupted_digest_keeps_copy_queued(self) -> None:
+        from app.scanner import ScanInterrupted
+        self.enable_copy()
+        self.job()
+        with patch("app.integrity.content_digest", side_effect=ScanInterrupted("stopped")):
+            self.assertIsNone(self.runner.claim_next(asyncio.Event()))
+        self.assertEqual(self.record().hook_status, "pending")
+        self.assertEqual(self.record().hook_attempts, 0)
+        self.assertIn("interrupted", self.record().hook_error)
+
     def test_untrusted_or_changed_deployment_script_fails_closed(self) -> None:
         self.job()
         self.update(hook_script="/bin/sh")
@@ -521,13 +548,22 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("output truncated", job.hook_output)
 
     async def test_controller_stop_kills_process_group_and_records_interrupted(self) -> None:
-        self.script.write_text("#!/bin/sh\nsleep 20 &\nprintf 'child:%s\\n' \"$!\"\nwait\n", encoding="utf-8")
+        ready = self.root / "child-started"
+        self.script.write_text(
+            "#!/bin/sh\nsleep 20 &\nprintf 'child:%s\\n' \"$!\"\n"
+            f": > {shlex.quote(str(ready))}\nwait\n", encoding="utf-8",
+        )
         self.job()
         stop = asyncio.Event()
         task = asyncio.create_task(self.runner.run_claim(self.runner.claim_next(), stop))
-        await asyncio.sleep(0.1)
-        stop.set()
-        await asyncio.wait_for(task, 5)
+        try:
+            async with asyncio.timeout(5):
+                while not ready.exists() and not task.done():
+                    await asyncio.sleep(0.01)
+            self.assertTrue(ready.exists(), "child did not signal readiness")
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 5)
         job = self.record()
         self.assertEqual(job.hook_status, "interrupted")
         self.assertIsNotNone(job.hook_finished_at)
@@ -560,7 +596,9 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("timed out", self.record().hook_error)
 
     async def test_escaped_background_stdout_cannot_block_timeout_cleanup(self) -> None:
-        self.settings.post_promotion_timeout_seconds = 0.1
+        # Give the helper time to launch Python and establish its pipe even
+        # when Docker is running under CPU emulation.
+        self.settings.post_promotion_timeout_seconds = 1
         escaped_pid = self.root / "escaped-child.pid"
         self.script.write_text(
             f"#!{sys.executable}\nimport subprocess, sys, time\nfrom pathlib import Path\n"
@@ -572,7 +610,8 @@ class PostPromotionTests(unittest.IsolatedAsyncioTestCase):
         self.job()
         try:
             with patch("app.post_promotion.PROCESS_TERMINATION_SECONDS", 0.1):
-                await asyncio.wait_for(self.runner.run_claim(self.runner.claim_next(), asyncio.Event()), 3)
+                await asyncio.wait_for(self.runner.run_claim(self.runner.claim_next(), asyncio.Event()), 5)
+            self.assertTrue(escaped_pid.exists(), "background fixture failed to start before timeout")
             job = self.record()
             self.assertEqual(job.hook_status, "failed")
             self.assertIn("timed out", job.hook_error)

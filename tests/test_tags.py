@@ -20,6 +20,12 @@ VALID_MAGNET = f"magnet:?xt=urn:btih:{'a' * 40}"
 
 
 class CustomTagValidationTests(unittest.TestCase):
+    def test_v2_only_magnet_requires_full_hash(self):
+        magnet = "magnet:?xt=urn:btmh:1220" + "a" * 64
+        self.assertEqual(JobCreate(magnet_uri=magnet, final_parent="/downloads/test").magnet_uri, magnet)
+        with self.assertRaises(ValidationError):
+            JobCreate(magnet_uri=magnet[:-1], final_parent="/downloads/test")
+
     def test_required_managed_tag_is_validated_at_startup(self) -> None:
         self.assertEqual(Settings(managed_tag="  torrent_intake  ").managed_tag, "torrent_intake")
         for managed_tag in (

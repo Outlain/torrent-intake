@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 from uuid import uuid4
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -13,7 +14,7 @@ from .event_writer import emit_event
 from .models import (
     FINAL_DESTINATION_EDITABLE_STATES, FINAL_DESTINATION_LOCK_MARKERS,
     FINAL_DESTINATION_PAUSED_RUN_LOCK_MARKERS, FINAL_DESTINATION_SCAN_LOCK_MARKERS,
-    Job, ScanRun,
+    Job, ScanFile, ScanRun,
 )
 from .metainfo import parse_torrent
 from .paths import canonical_final_parent, path_is_within
@@ -22,6 +23,9 @@ from .post_promotion import queue_promotion_hook
 from .qbt import QbtService, TorrentAlreadyExistsError
 from .scan_coordinator import SCAN_ACTION_STATES, SCAN_QUEUE_STATES, ScanCoordinator
 from .tags import encode_custom_tags, filter_selectable_custom_tags, normalize_custom_tags
+
+
+QBT_LINK_TIMEOUT_SECONDS = 120
 
 
 class FinalDestinationConflict(ValueError):
@@ -329,6 +333,9 @@ class JobService:
                 return job
 
             self._ensure_job_can_track_torrent(db, job, torrent)
+            self.scan_coordinator.guard.validate_common(
+                db, job, torrent, require_paused=False, require_complete=False
+            )
             self._sync_job_from_torrent(job, torrent)
             self._raise_for_qbt_error_state(torrent)
             self._apply_local_staging_policy(db, job, torrent)
@@ -356,6 +363,14 @@ class JobService:
             tracked_job = self._find_job_by_hash(db, torrent_hash=exc.torrent_hash, exclude_job_id=job.id)
 
             if existing_torrent is not None and tracked_job is None:
+                try:
+                    self.scan_coordinator.guard.validate_common(
+                        db, job, existing_torrent, require_paused=False, require_complete=False
+                    )
+                except RuntimeError as ownership_error:
+                    self._mark(job, "error", error=str(ownership_error))
+                    db.commit()
+                    raise ValueError(str(ownership_error)) from ownership_error
                 job.qbt_hash = getattr(existing_torrent, "hash", None) or exc.torrent_hash
                 self._sync_job_from_torrent(job, existing_torrent)
                 self._raise_for_qbt_error_state(existing_torrent)
@@ -406,18 +421,21 @@ class JobService:
             **source,
         )
 
-    def delete_job(self, db: Session, *, job_id: str) -> None:
+    def delete_job(self, db: Session, *, job_id: str, clear_states: set[str] | None = None) -> None:
         job = db.get(Job, job_id)
         if not job:
             raise LookupError("Job not found")
         # Intake-only removal. Never delete, pause, or modify the qBittorrent torrent here.
         # The predicate also protects against a hook claim racing a stale UI/session.
-        result = db.execute(delete(Job).where(
-            Job.id == job_id,
-            or_(Job.hook_status.is_(None), Job.hook_status.not_in(("pending", "running"))),
-        ))
+        eligible = (
+            self._clearable_jobs(clear_states) if clear_states is not None
+            else or_(Job.hook_status.is_(None), Job.hook_status.not_in(("pending", "running")))
+        )
+        result = db.execute(delete(Job).where(Job.id == job_id, eligible))
         if result.rowcount != 1:
             db.rollback()
+            if clear_states is not None:
+                raise ValueError("Job status changed before clearing. Review this row before forgetting it.")
             raise ValueError(
                 "Cannot remove a job with a queued or running post-promotion copy/script. "
                 "Wait for it to finish; pause Intake to interrupt a running action. "
@@ -435,11 +453,23 @@ class JobService:
     def move_waiting_jobs_to_nas(self, db: Session, *, job_ids: list[str], nas_staging_id: str | None = None) -> dict[str, object]:
         return self._bulk_apply(job_ids, lambda selected_id: self.move_waiting_job_to_nas(db, job_id=selected_id, nas_staging_id=nas_staging_id))
 
+    @staticmethod
+    def _clearable_jobs(states: set[str]):
+        # Only an explicit Forget may dismiss held threats or failed actions.
+        return and_(
+            Job.is_terminal.is_(True),
+            Job.state.in_(states - {"infected_held"}),
+            or_(Job.hook_status.is_(None), Job.hook_status.in_(("succeeded", "cancelled"))),
+            ~select(ScanFile.id).where(
+                ScanFile.job_id == Job.id, ScanFile.status == "infected", ScanFile.threat_event_due_at.is_not(None)
+            ).exists(),
+        )
+
     def delete_jobs_by_states(self, db: Session, *, states: set[str]) -> dict[str, object]:
         if not states:
             return self._empty_bulk_result()
-        jobs = list(db.scalars(select(Job).where(Job.state.in_(tuple(states))).order_by(Job.created_at.desc())))
-        return self.delete_jobs(db, job_ids=[job.id for job in jobs])
+        ids = list(db.scalars(select(Job.id).where(self._clearable_jobs(states)).order_by(Job.created_at.desc())))
+        return self._bulk_apply(ids, lambda job_id: self.delete_job(db, job_id=job_id, clear_states=states))
 
     def move_waiting_job_to_nas(self, db: Session, *, job_id: str, nas_staging_id: str | None = None) -> Job:
         job = db.get(Job, job_id)
@@ -778,17 +808,44 @@ class JobService:
         return "downloading"
 
     def _resolve_hash_for_job(self, db: Session, job: Job) -> None:
+        # updated_at is set on entering the wait. Polls must not extend the
+        # deadline indefinitely, including after a crash during submission.
+        expired = (
+            job.state in {"adding_to_qbt", "waiting_for_qbt_hash"}
+            and job.updated_at <= datetime.utcnow() - timedelta(seconds=QBT_LINK_TIMEOUT_SECONDS)
+        )
+        delayed = job.state == "waiting_for_qbt_hash" or expired
         torrent = self.qbt.find_by_unique_tag(job.unique_tag)
-        if torrent is None:
-            self._mark(job, "waiting_for_qbt_hash")
+        if expired and not getattr(torrent, "hash", None):
+            torrent = self.qbt.find_existing_from_magnet(job.magnet_uri)
+        if delayed:
+            db.refresh(job)
+            if job.is_terminal or job.state not in {"adding_to_qbt", "waiting_for_qbt_hash"}:
+                return  # A completion callback or other worker has already advanced this job.
+        if not getattr(torrent, "hash", None):
+            if expired:
+                self._mark(job, "error", error=(
+                    "Could not confirm submission to qBittorrent within "
+                    f"{QBT_LINK_TIMEOUT_SECONDS}s. Check qBittorrent before retrying this job."
+                ))
+            elif job.state != "waiting_for_qbt_hash":
+                self._mark(job, "waiting_for_qbt_hash")
         else:
-            job.qbt_hash = getattr(torrent, "hash", None)
-            job.torrent_name = getattr(torrent, "name", None)
-            job.last_seen_qbt_state = getattr(torrent, "state", None)
-            size = getattr(torrent, "size", None) or getattr(torrent, "total_size", None)
-            if isinstance(size, int):
-                job.size_bytes = size
-            self._mark(job, "downloading")
+            try:
+                torrent_hash = self.scan_coordinator.guard.validate_common(
+                    db, job, torrent, require_paused=False, require_complete=False
+                )
+            except RuntimeError as exc:
+                # A matching info hash alone does not authorize a storage move.
+                self._mark(job, "error", error=f"Cannot establish qBittorrent ownership: {exc}")
+            else:
+                job.qbt_hash = torrent_hash
+                self._sync_job_from_torrent(job, torrent)
+                self._mark(job, "downloading")
+                if delayed:
+                    # Initial submissions already evaluate staging immediately.
+                    # Delayed replies must also enforce capacity before the slow poll.
+                    self._apply_local_staging_policy(db, job, torrent)
         db.add(job)
         db.commit()
         db.refresh(job)
@@ -879,9 +936,11 @@ class JobService:
         # A delayed callback must not overwrite a scan/promotion or hook source.
         if job.is_terminal or job.state in SCAN_QUEUE_STATES or job.state in SCAN_ACTION_STATES:
             return job
+        now = datetime.utcnow()
         values = {
-            "completion_event_received_at": datetime.utcnow() - timedelta(seconds=self.settings.completion_grace_seconds),
-            "state": "completion_event_received", "updated_at": datetime.utcnow(),
+            # Duplicated callbacks must not postpone the original deadline.
+            "completion_event_received_at": func.coalesce(Job.completion_event_received_at, now),
+            "state": "completion_event_received", "updated_at": now,
         }
         if qbt_hash and job.qbt_hash != qbt_hash:
             self.logger.warning(
@@ -944,17 +1003,61 @@ class JobService:
                 db.add(job)
                 db.commit()
 
-    def process_scan_actions(self, db: Session) -> None:
-        jobs = list(
+    def process_due_downloads(self, db: Session) -> None:
+        """Revisit delayed callbacks and local magnet metadata on the short scheduler tick."""
+        cutoff = datetime.utcnow() - timedelta(seconds=max(0, self.settings.completion_grace_seconds))
+        due = select(Job.id).where(
+            Job.is_terminal.is_(False),
+            or_(
+                and_(Job.state.in_(("completion_event_received", "download_complete", "downloading")),
+                     Job.completion_event_received_at <= cutoff),
+                and_(Job.state == "downloading", Job.staging_actual == "local",
+                     Job.qbt_hash.is_not(None), Job.completion_event_received_at.is_(None),
+                     or_(Job.size_bytes.is_(None), Job.size_bytes <= 0,
+                         Job.last_seen_qbt_state.in_(("metaDL", "forcedMetaDL")))),
+            ),
+        ).order_by(Job.created_at)
+        for job_id in list(db.scalars(due)):
+            try:
+                job = db.get(Job, job_id, populate_existing=True)
+                if not job or job.is_terminal:
+                    continue
+                if job.completion_event_received_at is not None:
+                    self._process_one(db, job, ignore_event_grace=False)
+                elif job.state == "downloading" and job.staging_actual == "local":
+                    torrent = self.qbt.get_torrent(job.qbt_hash)
+                    if torrent is None or not (getattr(torrent, "size", 0) or getattr(torrent, "total_size", 0)):
+                        continue  # Do not enumerate the entire qB library until metadata arrives.
+                    self.scan_coordinator.guard.validate_common(
+                        db, job, torrent, require_paused=False, require_complete=False
+                    )
+                    self._sync_job_from_torrent(job, torrent)
+                    self._apply_local_staging_policy(db, job, torrent)
+                    db.commit()
+            except Exception:
+                db.rollback()
+                self.logger.exception("Deferred download check failed for job %s", job_id)
+
+    def process_scan_actions(self, db: Session) -> bool:
+        """Run post-scan actions and signal the scheduler to recheck local space."""
+        job_ids = list(
             db.scalars(
-                select(Job)
+                select(Job.id)
+                .outerjoin(ScanRun, ScanRun.job_id == Job.id)
                 .where(Job.state.in_(tuple(SCAN_ACTION_STATES)))
+                .where(or_(ScanRun.next_attempt_at.is_(None), ScanRun.next_attempt_at <= datetime.utcnow()))
                 .order_by(Job.updated_at.asc())
             )
         )
         released_local_capacity = False
-        for job in jobs:
-            job_id = job.id
+        for job_id in job_ids:
+            if self.scan_coordinator.promotion_stop.is_set():
+                break
+            # Earlier jobs may have taken a long time to verify. An operator
+            # may have forgotten this job since we selected the batch.
+            job = db.get(Job, job_id, populate_existing=True)
+            if not job or job.state not in SCAN_ACTION_STATES:
+                continue
             was_local = job.staging_actual == "local"
             try:
                 if job.state in {"scan_clean", "promoting"}:
@@ -969,9 +1072,15 @@ class JobService:
                     continue
                 message = str(exc).strip() or repr(exc)
                 self.logger.exception("Post-scan action failed for job %s; it will be retried", job_id)
-                current.last_error = f"Post-scan action will retry: {message}"
+                # Keep the original verdict and pending action durable. A failed
+                # critical notification is retried with the same deterministic ID.
+                run = db.get(ScanRun, job_id) or ScanRun(job_id=job_id)
+                run.failure_count = (run.failure_count or 0) + 1
+                delay = min(1800, 30 * (2 ** min(6, run.failure_count - 1)))
                 current.updated_at = datetime.utcnow()
-                db.add(current)
+                current.last_error = f"Post-scan action will retry in {delay}s: {message}"
+                run.next_attempt_at = current.updated_at + timedelta(seconds=delay)
+                db.add_all([current, run])
                 db.commit()
                 event_type = (
                     "promotion_failed"
@@ -980,15 +1089,17 @@ class JobService:
                     if current.state == "quarantining_infected"
                     else "scan_failed"
                 )
-                self._emit_action_event(
-                    event_type,
-                    "warning",
-                    f"Post-scan action failed: {message}",
-                    current,
-                    action_success=False,
-                )
-        if released_local_capacity:
-            self.process_waiting_for_local_space(db)
+                try:
+                    self._emit_action_event(
+                        event_type,
+                        "warning",
+                        f"Post-scan action failed: {message}",
+                        current,
+                        action_success=False,
+                    )
+                except Exception:
+                    self.logger.exception("Could not write post-scan failure event for job %s", job_id)
+        return released_local_capacity
 
     def _reconcile_clean_promotion(self, db: Session, job: Job) -> bool:
         canonical_destination = canonical_final_parent(job.final_parent, self.settings)
@@ -1020,10 +1131,12 @@ class JobService:
 
         save_path = getattr(torrent, "save_path", None)
         if not self._paths_equal(save_path, job.final_parent):
-            self.scan_coordinator.guard.validate_staging(
+            staged = self.scan_coordinator.guard.validate_staging(
                 db, job, torrent, require_paused=True
             )
             require_final_storage(self.settings, job.final_parent)
+            if not self.scan_coordinator.verify_promotion(db, job, torrent, staged, self.qbt, moved=False):
+                return False
             self.logger.info("Starting promotion for job %s to %s", job.id, job.final_parent)
             self.qbt.set_location(job.qbt_hash, job.final_parent)
             job.last_error = None
@@ -1031,7 +1144,9 @@ class JobService:
             db.commit()
             return False
 
-        self.scan_coordinator.guard.validate_destination(db, job, torrent)
+        destination = self.scan_coordinator.guard.validate_destination(db, job, torrent)
+        if not self.scan_coordinator.verify_promotion(db, job, torrent, destination, self.qbt, moved=True):
+            return False
         self._sync_job_from_torrent(job, torrent)
 
         if job.final_category:
@@ -1105,11 +1220,7 @@ class JobService:
 
         run = db.get(ScanRun, job.id)
         infected_path = (run.root_path if run else None) or job.content_path
-        if self._path_has_content(infected_path):
-            raise RuntimeError(
-                "qBittorrent no longer reports the infected torrent, but its staging content still exists "
-                f"at {infected_path}; refusing to mark deletion complete"
-            )
+        self._verify_infected_removal(db, job, infected_path)
         self._emit_action_event(
             "infected_content_deleted",
             "critical",
@@ -1238,6 +1349,13 @@ class JobService:
     def _process_one(self, db: Session, job: Job, *, ignore_event_grace: bool) -> None:
         if job.state in SCAN_QUEUE_STATES or job.state in SCAN_ACTION_STATES:
             return
+        now = datetime.utcnow()
+        if (not ignore_event_grace and job.completion_event_received_at
+                and now < job.completion_event_received_at + timedelta(seconds=self.settings.completion_grace_seconds)):
+            return
+        if (job.state == "adding_to_qbt"
+                and now < job.updated_at + timedelta(seconds=QBT_LINK_TIMEOUT_SECONDS)):
+            return  # The synchronous submit request may still be running.
         ensure_nas_choice(job, self.settings)
         if job.state == "waiting_for_nas" and not job.qbt_hash:
             try:
@@ -1302,14 +1420,9 @@ class JobService:
             job.download_complete_at = datetime.utcnow()
             self._mark(job, "download_complete")
 
-        event_ready = ignore_event_grace or (
-            job.completion_event_received_at
-            and datetime.utcnow() >= job.completion_event_received_at + timedelta(seconds=self.settings.completion_grace_seconds)
-        )
         if (
-            job.download_complete_at
+            is_complete and job.download_complete_at
             and job.state in {"download_complete", "completion_event_received", "downloading"}
-            and (event_ready or not job.completion_event_received_at)
         ):
             run = self.scan_coordinator.queue_job(db, job)
             db.add_all([job, run])
@@ -1458,7 +1571,10 @@ class JobService:
                 .where(Job.is_terminal == False)
                 .where(Job.staging_preference == "local")
                 .where(Job.staging_actual == "local")
-                .where(Job.qbt_hash.is_not(None))
+                    # The current hash may just have resolved in this session.
+                    # Keep it in FIFO order without holding a SQLite write lock
+                    # during the slow qBittorrent and storage checks.
+                    .where(or_(Job.qbt_hash.is_not(None), Job.id == current_job.id))
                 .order_by(Job.created_at.asc())
             )
         )
@@ -1616,17 +1732,42 @@ class JobService:
             current_remaining_bytes=current_remaining_bytes,
         )
 
-    @staticmethod
-    def _path_has_content(path_value: str | None) -> bool:
-        if not path_value or not os.path.lexists(path_value):
-            return False
+    def _verify_infected_removal(self, db: Session, job: Job, path_value: str | None) -> None:
+        """Only confirmed absence on the expected storage can complete deletion."""
+        root_value = job.staging_root_actual or job.staging_root_initial
+        if not root_value or not path_value:
+            raise StorageUnavailable("Cannot verify deletion without a known staging root and content path")
+        nas = (job.staging_actual or job.staging_preference) == "nas"
+        marker = job.nas_mount_marker if nas else None
+        require_storage(root_value, marker)
+        root = Path(root_value).resolve(strict=True)
+        root_info = root.stat()
+        if nas and not marker:
+            # An unmounted NAS can leave an accessible, empty local directory.
+            # For legacy jobs without markers require the scan's device identity.
+            device = db.scalar(select(ScanFile.device).where(
+                ScanFile.job_id == job.id, ScanFile.status == "infected",
+            ))
+            if device is None or device != root_info.st_dev:
+                raise StorageUnavailable("Cannot verify the original NAS device for deletion")
         path = Path(path_value)
-        if path.is_dir() and not path.is_symlink():
+        if not path.is_absolute() or ".." in path.parts or root not in path.parents:
+            raise StorageUnavailable("Cannot verify deletion outside the recorded staging root")
+        current = root
+        for part in path.relative_to(root).parts:
+            current /= part
             try:
-                next(path.iterdir())
-            except StopIteration:
-                return False
-        return True
+                info = current.lstat()  # Unlike lexists, propagate permission and I/O errors.
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError(f"Staging content still exists at {path}. Cannot verify deletion.")
+        else:
+            if next(path.iterdir(), None) is not None:
+                raise RuntimeError(f"Staging content still exists at {path}. Cannot verify deletion.")
+        require_storage(root_value, marker)
+        if not os.path.samestat(root_info, Path(root_value).stat()):
+            raise StorageUnavailable("Staging storage changed during deletion verification")
 
     @staticmethod
     def _paths_equal(left: str | None, right: str | None) -> bool:

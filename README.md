@@ -10,6 +10,29 @@ validation allows normal media libraries below `/downloads` while rejecting
 traversal, symlink escapes, staging roots, and operational locations such as
 `/downloads/docker`, `/app`, `/state`, `/var/lib/clamav`, and `/quarantine`.
 
+**Upgrading an existing Python deployment?** [Finish pending moves and actions
+before updating](#upgrading-existing-installations). This release adds per-file
+digests that older completed scans cannot supply.
+
+## Recent Jobs
+
+The table shows 50 jobs per page. Filters and sorting apply to the entire
+history. On narrow screens, scroll horizontally, use the arrows above the
+table, or jump to **Activity / Error**. **Copy error** copies the message or
+selects it for manual copying if clipboard access is unavailable.
+
+The browser checks the current page every five seconds. Unchanged results
+return no new rows. When data changes, the browser reuses rows by job ID and
+updates the affected cells. It defers changes to selected text until you
+clear the selection, even if that job leaves the page.
+
+Selected-job commands act on the current page. **Retry All Failed**, **Clear
+All Failed** and **Clear Completed** apply across pages and filters. **Clear
+Completed** retains held infections, pending threat notifications and pending,
+running, failed or interrupted copies and scripts. **Forget Selected** removes
+Intake tracking and checkpoints only. It can discard unresolved history and
+pending notices, but refuses jobs with a pending or running copy or script.
+
 ## Adding magnets and .torrent files
 
 In **New Intake**, paste magnets, select `.torrent` files, or combine both.
@@ -24,8 +47,12 @@ each row's destination, category and staging choice. Custom tags apply to all ro
   the size of the downloaded torrent or its files; existing scan policies apply.
 - File/mixed batches submit one item at a time, with progress and per-item errors.
   Successful items are removed from the review; failed items and their row settings
-  remain. Check Recent Jobs before retrying an uncertain/network-failed submission:
-  it may already have a durable error job that should use **Retry selected failed**.
+  remain. If a submission loses its connection, check Recent Jobs before
+  submitting again. For an existing error job, use **Retry Failed Selected**.
+- Magnets may use a v1 BTIH or a v2 SHA-256 BTMH hash. If Intake cannot
+  confirm an interrupted submission after 120 seconds, check qBittorrent
+  before retrying. Intake checks ownership tags before linking the job
+  and rechecks local capacity as delayed hashes and sizes become available.
 - v1, v2 and hybrid metadata are supported. The application validates bounded
   bencoded metadata and rejects unsafe paths/symlink entries; qBittorrent performs
   the final torrent-format validation. It never extracts files or fetches metadata
@@ -46,12 +73,8 @@ Metadata can contain tracker passkeys, so protect the data volume as before.
 Retained metadata counts toward the existing **512 MiB portable database backup
 limit**. Downloaded payloads and qBittorrent's own state still need separate backups.
 
-Before updating, take an encrypted backup, then pull/recreate `torrent-intake`
-while keeping `/app/data`. Startup adds two nullable columns without rebuilding
-jobs or resetting checkpoints. Existing magnet jobs and old backups remain valid.
-For rollback to an image predating uploads, restore the pre-update backup while
-Intake is paused; do not resume new file-upload jobs with that older image, which
-does not know how to resubmit their original metadata.
+An image predating uploads cannot resubmit saved torrent files. For rollback
+use a backup from before the upgrade.
 
 ## Containers and ClamAV flow
 
@@ -84,8 +107,9 @@ that boundary use the bounded member-inspection route described below. A larger
 media file is accepted only when `ffprobe` identifies an approved container with a real video
 stream and no unsupported stream or attachment type, or narrowly validated raw
 TrueHD audio. Torrent Intake then reads every byte in independent `512 MiB` ClamD
-windows with a `1024 KiB` overlap. Up to four windows from that file are streamed
-concurrently through separate private Unix-socket connections. The file is
+windows with a `1024 KiB` overlap. The default is one worker per file. Set
+`TI_PER_JOB_SCAN_WORKERS=4` to stream up to four windows concurrently through
+separate private Unix-socket connections. The file is
 opened once and read with explicit offsets; Torrent Intake does not copy it or
 create temporary chunk files. The overlap allows short byte signatures crossing
 a window edge to remain visible; it cannot preserve every signature or parser
@@ -139,11 +163,46 @@ described below; a handler label alone never grants an exception. Increasing siz
 limits will not fix an unsupported-type error. Share the diagnostic context
 (redacting private path names) for review.
 
-After updating the application image, use **Retry selected failed** for previously
-blocked `.ttc` or MP4 chapter-text jobs. Stored error text is refreshed on the next
-attempt, not when an image is pulled. No variables, mounts or database migrations are required.
-This additive compatibility fix does not reset existing clean checkpoints; normal
-file-identity, definition and policy checks still apply.
+### Diagnosing a ClamAV review hold
+
+`Heuristics.Broken.Media.JPEG.JFIFdupAppMarker` means ClamAV saw a duplicate
+JFIF header in JPEG data. The JPEG could be a standalone image or embedded
+cover art. Malware status remains undetermined. Intake keeps the torrent
+paused in staging, even under the `delete` infection policy.
+
+In **Recent Jobs → Activity / Error**, look for the ClamAV rule, `file` and
+`stage`. For example, `file="Movie/film.mkv"` with `stage="attachment"`,
+`stream_index=3` and `attachment="cover.jpg"` points to the cover inside
+that movie. Use **Copy error** to save the details. Redact private names
+and paths before sharing them.
+
+| Stage | What Intake can identify |
+| --- | --- |
+| `native` | The file sent whole to ClamD. A native reply may identify only the container. Intake cannot infer a particular embedded image from that reply. |
+| `attachment` | A separately scanned stream, its reported or generated name and extracted byte count. |
+| `media_window` | The byte offset and length of the affected window. A byte range alone cannot identify a stream. |
+
+When Intake separately scans an archive member, `archive_member` adds its
+name. A size-limit fallback can also record `native_limit`. Long names are
+escaped and shortened. Encrypted content has its own review reason.
+
+For a duplicate JFIF warning on a whole file, Intake tries to reproduce the
+same rule on individual objects. It uses the existing bounded readers for
+recognized ZIP/RAR archives when enabled, and for Matroska or MP4-style
+containers. This diagnostic gets up to 30 seconds within the original scan
+deadline. A match identifies one affected object. A timeout, unsupported
+format, or inconclusive check leaves the original hold intact. The check
+cannot approve, edit or delete the torrent.
+
+For older holds the dashboard can recover the outer filename if exactly one
+failed checkpoint remains. Earlier versions did not record attachment details.
+
+Check the reported file and mount, then use **Force recheck** in qBittorrent
+if you suspect an incomplete or damaged download. Use **Retry Failed Selected**
+to rescan and refresh older errors after upgrading. If the original torrent
+contains the same malformed data, redownloading identical bytes can reproduce
+the hold. Obtain a corrected source. Intake does not rewrite the payload,
+remove attachments or bypass this warning.
 
 ### MP4 chapter-text tracks
 
@@ -247,18 +306,17 @@ splitting must not hide an unresolved expansion/inspection problem. A native
 `MaxScanSize` result can still enter the verified-media route once, but every
 attachment must pass a complete scan and every media window must finish without
 an expansion limit. A limit at the minimum remains a policy failure, never a
-clean or malware verdict. A single application-wide semaphore caps
-all active ClamD streams at four, matching the sidecar's `MaxThreads 4`; `MaxQueue
-8` remains burst capacity rather than eight active scanners.
+clean or malware verdict. Intake limits active ClamD streams to four by
+default, matching the sidecar's `MaxThreads 4`. `MaxQueue 8` provides burst
+capacity.
 
 ClamD stages every active `INSTREAM` request in its temporary directory before
-scanning it. The examples therefore give the sidecar a `4 GiB` `/tmp` tmpfs for
-four concurrent `512 MiB` windows, leaving working headroom above the `2 GiB`
-raw-stream total. This is a maximum, not preallocated memory, and its actual use
-counts toward the sidecar's `8 GiB` memory limit. If either the window size or
-in-flight request cap is increased, increase both limits deliberately; an
-undersized temporary filesystem can make ClamD close a socket before returning a
-verdict.
+scanning it. Intake also limits the combined size of active streams to **3 GiB**
+across all jobs. Four `512 MiB` windows fit. Two `2000 MiB` native requests
+must take turns. This leaves room for parser work on the example sidecar's
+`4 GiB` `/tmp` tmpfs. Actual tmpfs use counts toward the sidecar's `8 GiB`
+memory limit. An undersized temporary filesystem can still cause socket
+failures.
 
 This policy is intentionally recorded as
 `media_windows_and_attachments`, not a native whole-file ClamAV verdict.
@@ -379,22 +437,6 @@ Use occasional full scans with current definitions as well as changed-file scans
 FreshClam updates signatures only: update ClamAV/FFmpeg images and media players
 separately. Do not treat a no-detection result as proof that opening media is safe.
 
-### Upgrading to the attachment policy
-
-Pause/stop Torrent Intake before recreating **both** the application and its ClamD
-sidecar from this release. Do not run an old application against the newly enabled
-warning options: old response parsers may misclassify them as infections. No mount
-or database-schema change is needed; keep `/app/data`. The default label is now
-`clamav-policy-v5-media-attachments`. A built-in implementation revision is also
-included in the policy fingerprint, so retaining an explicit older environment
-label cannot reuse weaker clean checkpoints. Active jobs re-evaluate their old
-clean files once under this policy; already-promoted jobs are not recalled.
-Newly completed checkpoints retain the usual restart recovery behavior.
-
-For rollback, restore matching application and sidecar image versions together,
-keeping the database and mounts. Older policy fingerprints may require another
-scan of active jobs. No automatic deletion or new infection action is introduced.
-
 ## qBittorrent safety gates
 
 Before scanning, final promotion, quarantine, or deletion, the current
@@ -413,16 +455,27 @@ qBittorrent record is fetched again. Depending on the action, the service checks
 - the canonical final destination is still inside an approved media root; and
 - post-move save/content paths match the expected final or quarantine boundary.
 
-Clean promotion is only marked done after qBittorrent reports the canonical final
-save path. The torrent is then optionally categorized and resumed for seeding.
-Any failed safety check leaves the job retryable or in an explicit error state.
+Intake compares qBittorrent's selected files and their sizes with the scan
+inventory. Missing selected files, empty inventories and disappearing files
+block promotion. Skipped and padding files can be absent. Any extra files
+present in the content tree must also pass scanning.
+
+Before requesting a move, Intake checks the staged files against their clean
+checkpoints. At the destination, changed file identities trigger a whole-file
+SHA-256 comparison. A rename can change timestamps and a cross-device move can
+change every file identity. Allow time for additional reads, especially on a
+NAS. Intake verifies the destination before setting the category and resuming
+seeding. The copy or script worker checks the promoted source again before
+execution. Long move checks run separately from the scan scheduler.
 
 ## Durable scan checkpoints
 
 SQLite under `/app/data` stores one `scan_files` row per relative path, including
-its full identity, verdict, ClamAV engine/database identity, policy identity,
-attempt count, and timing. A restart returns only an in-progress file to pending;
-already clean files remain checkpointed. The manifest is rebuilt after all
+its full identity, verdict, SHA-256 digest for clean files, ClamAV engine/database
+identity, policy identity, attempt count and timing. Intake hashes native
+streams as they are sent. When a complete digest is unavailable, it reads the
+original file to compute it. A restart returns an in-progress file to pending.
+Already clean files with valid digests remain checkpointed. The manifest is rebuilt after all
 pending files finish, so additions, replacements, deletions, symlinks, and
 special files block the final clean gate. Engine or policy changes reset relevant
 checkpoints; a signature-only database update is recorded without discarding
@@ -454,12 +507,20 @@ container path. The safer default `hold` preserves compatibility with the curren
 qBittorrent mounts and needs no extra mount. Automatic deletion is never the only
 choice.
 
-Threats and actions are atomically written to
-`/opt/docker/clamav-shared/events/torrent-intake`. Event IDs for terminal actions
-are deterministic, so retries do not duplicate Telegram delivery. Operational
-failures get distinct IDs for notifier aggregation. `clamav-notifier` is the sole
-Telegram sender; the former direct Telegram code and dependency were removed.
-Events never include passwords, tokens, passkeys, or magnet URIs.
+An offline NAS cannot confirm deletion. Intake checks the pinned mount marker
+or, without one, matches the NAS device to the infected file's recorded device.
+An unknown path, inaccessible storage or remaining files keep deletion pending.
+
+Threat notices survive restarts in SQLite until Intake writes them to
+`/events` for `clamav-notifier`. A spool write failure schedules another
+attempt after 30 seconds. An infection action stays pending until its result
+event is written. Retries use stable event IDs. Telegram delivery happens
+separately. Check spool permissions and free space if events are pending.
+
+Failed promotion and infection actions retry with delays from 30 seconds
+up to 30 minutes. A failure to write a secondary warning is logged and does
+not stop new scans. Failed or interrupted **copies and scripts** require
+explicit review and retry.
 
 ## Paths and mounts
 
@@ -690,9 +751,10 @@ changes**. The main job remains done and the separate post-promotion status show
 the problem. The default whole-action timeout is `7200` seconds; adjust it in the
 UI for expected size and speed. Restarting or pausing while an action runs marks
 it interrupted and requires explicit review/retry, because some data may already
-have been copied. Disabling an action leaves already queued work pending; it is
-not cancellation. Queued/running work prevents **Clear completed** from forgetting
-its job.
+have been copied. Disabling an action leaves already queued work pending.
+**Clear Completed** preserves jobs with queued, running,
+failed or interrupted actions. Unlock administration and open **Copy status**
+or **Script status** to view the captured output.
 
 Directory targets are reserved exclusively and populated in place for NFS
 compatibility. **They can be visible before copying finishes**; consumers must
@@ -807,17 +869,33 @@ for custom workflows, but is unnecessary for built-in copying. Its destination
 constant must be edited if used. Script files/constants are not in Intake backups;
 restore them and the read-only `/hooks` mount separately. No SSH client is installed.
 
-### Upgrading existing installations
+## Upgrading existing installations
 
-Pause/drain Intake and make an encrypted backup before deploying this update.
-Keep the same `/app/data` mount. The additive migration preserves jobs and scan
-checkpoints, pins existing staging choices, and leaves the optional hook disabled
-unless explicitly enabled. No old completed jobs are automatically copied.
-Mount any additional storage in both Intake and qBittorrent at matching container
-paths, then configure the named locations through Settings & Help and restart.
-For rollback, stop Intake and restore the **pre-update** data/configuration with
-the older image; do not assume an older image understands the new settings keys.
-Never run old and new Intake controllers against the same qBittorrent instance.
+1. Stop submitting new work. Use **Start Maintenance** to stop new scans.
+   While the old controller is still running, let promotions, qBittorrent
+   moves, copies and scripts finish. Review failed or interrupted actions
+   you still intend to run. Pausing Intake can interrupt a running hook.
+2. Choose **Pause Intake**, wait for **drained** and [download an encrypted
+   backup](#download-and-restore). Preserve the image versions, deployment
+   settings, qBittorrent state and payloads separately.
+3. Recreate Intake and its matching ClamD sidecar, keeping `/app/data`,
+   environment overrides and mount paths. Older Intake versions can
+   misclassify new ClamAV warnings. Startup adds checkpoint digest and
+   notification fields automatically. No new mount or variable is needed.
+4. Check the storage, settings and infection policy. Choose **Verify &
+   resume**, then **End Maintenance**. Review **Activity / Error**.
+
+Active staged jobs rescan files whose old clean checkpoints lack SHA-256
+digests. Completed jobs stay completed. If a move **already reached the
+destination** without the required digests, Intake keeps the torrent stopped.
+An old copy or script request without these digests fails before execution.
+Retrying the same action cannot recover missing scan evidence. Review the
+files and qBittorrent state, preserve the payload and arrange a fresh intake
+scan in staging before relying on those files. Do not fabricate checkpoints.
+
+For rollback, stop Intake and restore the **pre-update** data and settings
+with matching older application and sidecar images. Never run two controllers
+against the same qBittorrent instance.
 
 ## Important configuration
 
@@ -869,8 +947,8 @@ written without the `TI_` prefix in `settings.json`:
 | `TI_LARGE_MEDIA_OVERLAP_KIB` | `1024` | repeated bytes between adjacent windows |
 | `TI_LARGE_MEDIA_PROBE_TIMEOUT_SECONDS` | `120` | ffprobe container-validation deadline |
 | `TI_LARGE_MEDIA_SCAN_TIMEOUT_SECONDS` | `172800` | total deadline for one large media file (two days) |
-| `TI_PER_JOB_SCAN_WORKERS` | `4` in the examples; built-in fallback `1` | concurrent byte ranges within one large media file |
-| `TI_CLAMD_MAX_INFLIGHT_REQUESTS` | `4` | application-wide active ClamD stream cap; keep at or below ClamD `MaxThreads` |
+| `TI_PER_JOB_SCAN_WORKERS` | `1` | workers for byte windows within one large media file |
+| `TI_CLAMD_MAX_INFLIGHT_REQUESTS` | `4` | simultaneous ClamD requests across all jobs, also subject to a fixed 3 GiB combined stream budget |
 | `TI_MAX_CONCURRENT_SCANS` | `2` | normal scan slots |
 | `TI_MAX_SCAN_SLOTS` | `4` | operator hard ceiling |
 | `TI_LARGE_SCAN_GIB` | `2` | jobs at/above this size use the bounded large-scan slot |
@@ -881,9 +959,11 @@ limit, a free-space buffer, reservation of remaining bytes for all local qB
 downloads, and either queueing or NAS overflow. The worker logs startup capacity
 diagnostics but never queries public torrent services.
 
-The UI/API has no login. The example binds it to
-`127.0.0.1:${TI_UI_HOST_PORT:-8095}`; place an authenticated reverse proxy in
-front before remote exposure.
+Restrict the UI and API to trusted operators or put them behind an
+authenticated reverse proxy. The example binds to `127.0.0.1:${TI_UI_HOST_PORT:-8095}`.
+Ordinary job and scanner controls have no login. Job responses still reveal
+file names, paths, hashes and errors. The admin token protects `/admin/`
+routes only. No new authentication environment variable is required.
 
 To give native scans more parser/expanded-data headroom for raw files that remain
 below the `2000 MiB` file and stream boundary, set this on the
@@ -1099,8 +1179,11 @@ use its new token to unlock restore and the original backup passphrase to decryp
    and drain if it is an existing installation, select the backup, enter its
    passphrase, and select **Stage Restore for Next Restart**. Confirm replacement.
 8. Restart the container in Portainer. Before opening the app database, the image
-   launcher validates and applies the staged restore. The previous installation
-   is kept in `before-restore-<id>/`. Receiving environment overrides still win;
+   launcher validates and applies the staged restore. Intake checks for invalid
+   combinations of saved settings and receiving environment overrides both at
+   upload and before replacement. Resolve any reported conflicts first.
+   The previous installation is kept in `before-restore-<id>/`.
+   Receiving environment overrides still win and
    the receiving database/data-directory locations and admin token are retained.
    Keep the image's standard entrypoint; a normal `command: uvicorn ...` override
    still runs through that launcher.
@@ -1165,7 +1248,11 @@ curl -fsS -X POST "http://torrent-intake:8000/events/qbt-complete-form" \
 ```
 
 Use the actual private service address in the Gluetun deployment and quote qB
-placeholders. The background poller still discovers missed callbacks.
+placeholders. The first matching callback starts the `TI_COMPLETION_GRACE_SECONDS`
+wait (15 seconds by default). Duplicates do not extend it. The scheduler
+rechecks qBittorrent after that wait, normally on its next three-second tick.
+An accepted callback alone cannot start a scan. The background poller still
+discovers missed callbacks.
 
 ## API summary
 
@@ -1174,7 +1261,19 @@ placeholders. The background poller still discovers missed callbacks.
   JSON containing `final_parent`, optional `final_category`, `staging_preference`
   and `custom_tags`). Bulk file clients submit this endpoint sequentially, as the
   UI does; do not encode file bytes in JSON or submit multiple files per request.
-- `GET /jobs`, `GET /jobs/{id}`: inspect jobs
+- `GET /jobs` and `GET /jobs/{id}` return job information. Job responses omit
+  `magnet_uri`, uploaded metadata bytes and `hook_output`. Clients that read
+  these fields must adjust.
+- `GET /jobs?limit=50&offset=0&sort=newest&filter=all` pages the history.
+  Omit `limit` for the unpaged list or use 1–250. Sort by `newest` or `oldest`.
+  Filters include `all`, `scan_queue`, `scan_paused`, `completed`, `failed` and
+  `downloading`. `X-Total-Count` counts matching jobs. `X-Failed-Count` and
+  `X-Clearable-Count` cover the entire history. Send the page's `ETag` as
+  `If-None-Match` to receive `304` when the data and counts are unchanged.
+- `POST /jobs/retry-failed` retries jobs in the `error` state across all pages.
+- `GET /admin/jobs/{id}/output` returns captured hook output with the
+  `X-TI-Admin-Token` header. `POST /admin/jobs/{id}/retry-hook` and
+  `POST /admin/jobs/{id}/cancel-copy` also require a paused, drained controller.
 - `PATCH /jobs/{id}/final-destination`: change a downloading or safely paused
   unfinished scan job's planned final folder with `final_parent` and
   `expected_final_parent`. A stale destination or ineligible lifecycle state
@@ -1193,8 +1292,8 @@ placeholders. The background poller still discovers missed callbacks.
 - `POST /events/qbt-complete` and `/events/qbt-complete-form`
 - `GET /health` and `GET /ui`
 
-Job deletion endpoints remove only Torrent Intake tracking unless the explicitly
-configured infected action is `delete`.
+Job deletion endpoints only remove Intake tracking. The separate `delete`
+infection policy can remove a verified infected torrent and its files.
 
 ## Deployment, migration, and builds
 
@@ -1207,12 +1306,9 @@ TI_QBT_PASSWORD=test TI_COMPLETION_EVENT_TOKEN=test \
 docker compose -f docker-compose.example.yml up -d
 ```
 
-At startup SQLAlchemy creates new tables and `upgrade_schema()` applies additive,
-idempotent columns/indexes to existing SQLite databases, including the per-file
-`scan_method` audit field. Back up the database before the first deployment.
-Per-file scan state and interrupted actions are recovered automatically. The
-large-media policy-version change intentionally invalidates old clean
-checkpoints so eligible files are evaluated under the new route once.
+At startup SQLAlchemy creates new tables and `upgrade_schema()` adds columns
+and indexes to existing SQLite databases. See [upgrading existing
+installations](#upgrading-existing-installations) before replacing images.
 
 ```sh
 docker build -t torrent-intake:test .

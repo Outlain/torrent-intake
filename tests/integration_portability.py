@@ -228,8 +228,12 @@ def main():
             assert status == 200
             restored_jobs = {job["id"]: job for job in json.loads(body)}
             for identifier, expected in expected_job_snapshots.items():
+                assert "hook_output" not in restored_jobs[identifier] and "magnet_uri" not in restored_jobs[identifier]
+                assert request(18001, f"/admin/jobs/{identifier}/output")[0] == 403
+                status, detail = request(18001, f"/admin/jobs/{identifier}/output", token=new_token)
+                assert status == 200 and json.loads(detail)["hook_output"] == expected["hook_output"]
                 for name in ("staging_actual", "nas_staging_id", "nas_staging_label", "nas_staging_path",
-                             "hook_status", "hook_error", "hook_output", "hook_exit_code", "hook_kind", "hook_destination",
+                             "hook_status", "hook_error", "hook_exit_code", "hook_kind", "hook_destination",
                              "hook_copy_source_root", "hook_copy_relative_path"):
                     assert restored_jobs[identifier][name] == expected[name], f"restored job API changed {name}"
             with sqlite3.connect(destination / "torrent_intake.db") as db:

@@ -900,6 +900,41 @@
 
     .jobs-panel {
       padding: 22px 24px 24px;
+      min-width: 0;
+    }
+
+    .jobs-toolbar, .jobs-toolbar-row, .jobs-toolbar-group, .scanner-controls {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .jobs-navigation, .jobs-nav-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .jobs-navigation {
+      justify-content: space-between;
+      margin-bottom: 10px;
+      color: var(--muted);
+      font-size: 0.86rem;
+    }
+
+    .jobs-navigation .button-secondary {
+      padding: 9px 12px;
+      width: auto;
+      min-width: 40px;
+    }
+
+    .jobs-nav-group[hidden] {
+      display: none;
+    }
+
+    .jobs-nav-group {
+      font-variant-numeric: tabular-nums;
     }
 
     .jobs-head {
@@ -1088,16 +1123,22 @@
       text-transform: uppercase;
     }
 
-    .scan-activity {
-      min-width: 260px;
-    }
-
     .scan-activity > * + * {
       margin-top: 7px;
     }
 
     .scan-activity-copy {
       line-height: 1.42;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      user-select: text;
+    }
+
+    .cell-last-error .copy-error {
+      margin-top: 8px;
+      padding: 6px 10px;
+      font-size: .8rem;
+      width: auto;
     }
 
     .scan-progress-meta {
@@ -1152,9 +1193,10 @@
     }
 
     .table-wrap {
-      display: block;
-      overflow-x: auto;
-      overflow-y: auto;
+      width: 100%;
+      min-width: 0;
+      max-height: clamp(16rem, 66vh, 50rem);
+      overflow: auto;
       -webkit-overflow-scrolling: touch;
       scrollbar-color: rgba(152, 168, 191, 0.45) transparent;
       border-radius: 20px;
@@ -1179,8 +1221,9 @@
 
     table {
       width: 100%;
+      table-layout: fixed;
       border-collapse: collapse;
-      min-width: 1280px;
+      min-width: 1380px;
     }
 
     th,
@@ -1219,13 +1262,8 @@
       line-height: 1.45;
     }
 
-    .cell-id,
-    .cell-name,
-    .cell-final-parent,
-    .cell-hash,
-    .cell-last-error {
+    .table-wrap td {
       overflow-wrap: anywhere;
-      word-break: break-word;
     }
 
     .cell-select {
@@ -1236,39 +1274,25 @@
       white-space: nowrap;
     }
 
-    .cell-id {
-      min-width: 170px;
-      max-width: 220px;
+    /* Keep widths stable as live text changes. Leave the balance for names. */
+    th.cell-id { width: 11%; }
+    th.cell-state { width: 14%; }
+    th.cell-final-parent { width: 14%; }
+    th.cell-stage { width: 9%; }
+    th.cell-hash { width: 10%; }
+    th.cell-last-error { width: 23%; }
+
+    @media (max-width: 400px) {
+      th.cell-last-error { width: calc(100vw - 76px); }
     }
 
-    .cell-name {
-      min-width: 250px;
-    }
-
-    .cell-state {
-      min-width: 126px;
-      white-space: nowrap;
+    .cell-state, .cell-stage {
       vertical-align: middle;
     }
 
-    .cell-final-parent {
-      min-width: 230px;
-    }
-
-    .cell-stage {
-      min-width: 90px;
-      white-space: nowrap;
-      vertical-align: middle;
-    }
-
-    .cell-hash {
-      min-width: 210px;
-      max-width: 280px;
-    }
-
-    .cell-last-error {
-      min-width: 320px;
-      max-width: 460px;
+    .cell-state .state-pill {
+      max-width: 100%;
+      white-space: normal;
     }
 
     .activity-error {
@@ -1400,10 +1424,6 @@
         position: static;
         margin-top: 8px;
         max-height: 220px;
-      }
-
-      table {
-        min-width: 1120px;
       }
 
       .jobs-meta {
@@ -1766,7 +1786,7 @@
         <div class="jobs-head">
           <div>
             <h2 class="jobs-title">Recent Jobs</h2>
-            <div class="jobs-meta" id="jobs-meta">Waiting for first refresh. Swipe sideways on narrow screens to view all columns.</div>
+            <div class="jobs-meta" id="jobs-meta">Loading jobs…</div>
           </div>
         </div>
 
@@ -1816,7 +1836,7 @@
               <span id="nas-staging-action-help" class="visually-hidden">This action changes only the temporary intake and download staging location for locally staged jobs waiting for local space or an unavailable NAS fallback. Scanning and promotion to the chosen final library destination still happen later.</span>
               <button id="delete-selected-button" class="button-secondary toolbar-button danger-soft" type="button">Forget Selected</button>
               <button id="retry-failed-button" class="button-secondary toolbar-button" type="button">Retry All Failed</button>
-              <button id="clear-completed-button" class="button-secondary toolbar-button" type="button">Clear All Completed</button>
+              <button id="clear-completed-button" class="button-secondary toolbar-button" type="button" title="Keeps held infections and unfinished or unsuccessful actions.">Clear Completed</button>
               <button id="clear-failed-button" class="button-secondary toolbar-button danger-soft" type="button">Clear All Failed</button>
             </div>
           </div>
@@ -1848,8 +1868,20 @@
           <div class="jobs-toolbar-status" id="jobs-toolbar-status">No jobs selected.</div>
         </div>
 
-        <div class="table-wrap">
-          <table>
+        <div class="jobs-navigation">
+          <div class="jobs-nav-group">
+            <button type="button" id="jobs-previous" class="button-secondary" aria-controls="jobs-tbody" disabled>Previous</button>
+            <span id="jobs-range" aria-live="polite"></span>
+            <button type="button" id="jobs-next" class="button-secondary" aria-controls="jobs-tbody" disabled>Next</button>
+          </div>
+          <div id="jobs-scroll-controls" class="jobs-nav-group" hidden>
+            <button type="button" id="jobs-left" class="button-secondary" aria-label="Scroll job columns left" aria-controls="jobs-scroll">←</button>
+            <button type="button" id="jobs-right" class="button-secondary" aria-label="Scroll job columns right" aria-controls="jobs-scroll">→</button>
+            <button type="button" id="jobs-activity" class="button-secondary" aria-controls="jobs-scroll">Activity / Error ↠</button>
+          </div>
+        </div>
+        <div id="jobs-scroll" role="region" aria-label="Recent jobs, scroll for more columns" tabindex="0" class="table-wrap">
+          <table aria-label="Recent jobs">
             <thead>
               <tr>
                 <th class="cell-select">Sel</th>
@@ -1863,20 +1895,7 @@
               </tr>
             </thead>
             <tbody id="jobs-tbody">
-              {% for job in jobs %}
-              <tr>
-                <td class="cell-select"><input class="job-checkbox" type="checkbox" data-job-id="{{ job.id }}"></td>
-                <td class="mono cell-id">{{ job.id }}</td>
-                <td class="cell-name">{{ job.torrent_name or job.torrent_file_name or '-' }}</td>
-                <td class="cell-state"><span class="state-pill" data-state="{{ job.state }}">{{ 'Waiting for NAS mount' if job.state == 'waiting_for_nas' else job.state }}</span></td>
-                <td class="mono cell-final-parent"><div>{{ job.final_parent }}</div>{% if job.can_edit_final_destination %}<button type="button" class="button-secondary edit-final-destination" data-edit-final-destination="{{ job.id }}" data-final-parent="{{ job.final_parent }}" data-torrent-name="{{ job.torrent_name or job.torrent_file_name or job.id }}" aria-haspopup="dialog" aria-controls="final-destination-dialog">Edit final location</button>{% endif %}</td>
-                <td class="cell-stage">{{ job.staging_actual or job.staging_preference }}{% if job.nas_staging_id %}<small>{{ 'NAS' if (job.staging_actual or job.staging_preference) == 'nas' else 'NAS fallback' }}: {{ job.nas_staging_label or job.nas_staging_id }} · {{ job.nas_staging_path or '' }}</small>{% endif %}</td>
-                <td class="mono cell-hash">{{ job.qbt_hash or '-' }}</td>
-                <td class="cell-last-error{% if job.last_error %} activity-error{% endif %}">{{ job.last_error or job.activity_summary or '-' }}
-                  {% if job.hook_status %}<details class="job-hook-result" data-job-id="{{ job.id }}"><summary>{{ 'Copy' if job.hook_kind == 'copy' else 'Script' }} status: {{ job.hook_status }}</summary>{% if job.hook_kind == 'copy' and job.hook_destination %}<p>Copy destination: {{ job.hook_destination.rstrip('/') }}{% if job.hook_copy_relative_path %}/{{ job.hook_copy_relative_path }}{% endif %}</p>{% if job.hook_copy_source_root %}<p>Saved copy rule: {{ job.hook_copy_source_root }} → {{ job.hook_destination }}</p>{% endif %}{% endif %}{% if job.hook_error %}<p>{{ job.hook_error }}</p>{% endif %}{% if job.hook_exit_code is not none %}<p>Exit code: {{ job.hook_exit_code }}</p>{% endif %}{% if job.hook_output %}<p>{{ 'Copy' if job.hook_kind == 'copy' else 'Script' }} output:</p><pre>{{ job.hook_output }}</pre>{% endif %}</details>{% endif %}
-                </td>
-              </tr>
-              {% endfor %}
+              <tr class="empty-row"><td colspan="8">Loading jobs…</td></tr>
             </tbody>
           </table>
         </div>
@@ -1920,6 +1939,13 @@
     const jobsMeta = document.getElementById('jobs-meta');
     const jobsToolbarStatus = document.getElementById('jobs-toolbar-status');
     const jobsTbody = document.getElementById('jobs-tbody');
+    const jobsScroll = document.getElementById('jobs-scroll');
+    const jobsLeft = document.getElementById('jobs-left');
+    const jobsRight = document.getElementById('jobs-right');
+    const jobsActivity = document.getElementById('jobs-activity');
+    const jobsPrevious = document.getElementById('jobs-previous');
+    const jobsNext = document.getElementById('jobs-next');
+    const jobsRange = document.getElementById('jobs-range');
     const selectAllJobsCheckbox = document.getElementById('select-all-jobs');
     const jobsSortSelect = document.getElementById('jobs-sort-select');
     const jobsFilterSelect = document.getElementById('jobs-filter-select');
@@ -1959,7 +1985,8 @@
     const privateJobTagPrefix = {{ private_job_tag_prefix | tojson }};
     const maxTagSuggestions = 40;
     const magnetUriPattern = /magnet:\?(?:(?!\s|magnet:\?).)+/gi;
-    const btihPattern = /(^|[?&])xt=urn:btih:([A-Za-z0-9]{32}|[A-Fa-f0-9]{40})($|&)/i;
+    const btihPattern = /(?:^|[?&])xt=urn:btih:([A-Z2-7]{32}|[A-F0-9]{40})(?:$|&)/i;
+    const btmhPattern = /(?:^|[?&])xt=urn:btmh:(1220[A-F0-9]{64})(?:$|&)/i;
 
     let knownFinalPaths = [];
     let knownCategories = [];
@@ -1968,9 +1995,15 @@
     let tagMenuOptions = [];
     let activeTagOptionIndex = -1;
     let latestJobs = [];
-    let selectedJobIds = new Set();
+    const selectedJobIds = new Set();
+    const pageSize = 50;
+    let jobsOffset = 0;
+    let failedJobs = 0, clearableJobs = 0;
     let jobsSortOrder = 'newest';
     let jobsFilter = 'all';
+    let jobsRequest = null, jobsETag = null;
+    let deferredSelection = false;
+    let scannerRequest = 0;
     let currentScannerStatus = null;
     let selectedTorrentFiles = [];
     let pendingBulkItems = [];
@@ -1978,8 +2011,6 @@
     let singleSubmitting = false;
     let jobsToolbarFlashTimer = null;
     let finalPathTimer = null;
-    let jobsRefreshTimer = null;
-    let jobsRequestInFlight = false;
     let settingsReturnFocus = null;
     let editingFinalDestination = null;
     let finalDestinationSaving = false;
@@ -2025,8 +2056,16 @@
       formStatus.classList.toggle('error', Boolean(isError));
     }
 
+    function setText(node, value) {
+      if (node.textContent !== value) node.textContent = value;
+    }
+
+    function setDisabled(button, disabled) {
+      if (button.disabled !== disabled) button.disabled = disabled;
+    }
+
     function setJobsToolbarStatus(message, isError = false) {
-      jobsToolbarStatus.textContent = message || '';
+      setText(jobsToolbarStatus, message || '');
       jobsToolbarStatus.classList.toggle('error', Boolean(isError));
     }
 
@@ -2095,20 +2134,17 @@
       const defaultSlots = Math.max(Number(status.default_slots || 1), 1);
       const requestedSlots = Math.max(Number(status.requested_slots || defaultSlots), 1);
       const hardMaxSlots = Math.max(Number(status.hard_max_slots || defaultSlots), 1);
-      scannerSlotsSelect.innerHTML = '';
-      for (let slots = 1; slots <= hardMaxSlots; slots += 1) {
-        const option = document.createElement('option');
-        option.value = String(slots);
-        if (slots === defaultSlots) {
-          option.textContent = `${slots} (default)`;
-        } else if (slots > defaultSlots) {
-          option.textContent = `${slots} (temporary boost)`;
-        } else {
-          option.textContent = String(slots);
+      const slotOptionsKey = `${hardMaxSlots}/${defaultSlots}`;
+      if (scannerSlotsSelect.dataset.optionsKey !== slotOptionsKey) {
+        scannerSlotsSelect.dataset.optionsKey = slotOptionsKey;
+        scannerSlotsSelect.replaceChildren();
+        for (let slots = 1; slots <= hardMaxSlots; slots += 1) {
+          const suffix = slots === defaultSlots ? ' (default)' : slots > defaultSlots ? ' (temporary boost)' : '';
+          scannerSlotsSelect.append(new Option(slots + suffix, String(slots)));
         }
-        scannerSlotsSelect.appendChild(option);
       }
-      scannerSlotsSelect.value = String(Math.min(requestedSlots, hardMaxSlots));
+      const slotValue = String(Math.min(requestedSlots, hardMaxSlots));
+      if (scannerSlotsSelect.value !== slotValue) scannerSlotsSelect.value = slotValue;
 
       const mode = status.boost_until_queue_empty
         ? `temporary ${requestedSlots}-slot boost`
@@ -2119,7 +2155,7 @@
       const maintenanceText = status.maintenance_mode
         ? (status.maintenance_drained ? ' | maintenance ready: drained' : ' | maintenance: draining current files')
         : '';
-      scannerStatus.textContent = `${status.active || 0} active, ${status.queued || 0} queued, ${status.paused || 0} paused | ${status.active_large || 0}/${status.max_large_scans || 1} large | ${status.per_job_scan_workers || 1} range workers/job, ${status.clamd_max_inflight_requests || 1} ClamD max | ${mode}${boostHint}${maintenanceText}`;
+      setText(scannerStatus, `${status.active || 0} active, ${status.queued || 0} queued, ${status.paused || 0} paused | ${status.active_large || 0}/${status.max_large_scans || 1} large | ${status.per_job_scan_workers || 1} range workers/job, ${status.clamd_max_inflight_requests || 1} ClamD max | ${mode}${boostHint}${maintenanceText}`);
 
       const health = status.health || {};
       const engine = health.engine_version ? `engine ${health.engine_version}` : 'engine unknown';
@@ -2128,26 +2164,28 @@
       const age = hasDefinitionAge && Number.isFinite(Number(health.definitions_age_hours))
         ? `${Number(health.definitions_age_hours).toFixed(1)}h old`
         : 'age unknown';
-      scannerHealth.textContent = `${health.message || 'Scanner health unavailable.'} ${engine}; ${definitions}, ${age}.`;
+      setText(scannerHealth, `${health.message || 'Scanner health unavailable.'} ${engine} · ${definitions}, ${age}.`);
 
-      scannerStatusCard.classList.remove('error', 'warning', 'maintenance');
-      if (status.maintenance_mode) scannerStatusCard.classList.add('maintenance');
-      if (health.status === 'warning') scannerStatusCard.classList.add('warning');
-      if (health.can_scan === false && !status.maintenance_mode) scannerStatusCard.classList.add('error');
+      scannerStatusCard.classList.toggle('maintenance', Boolean(status.maintenance_mode));
+      scannerStatusCard.classList.toggle('warning', health.status === 'warning');
+      scannerStatusCard.classList.toggle('error', health.can_scan === false && !status.maintenance_mode);
 
-      scannerMaintenanceButton.textContent = status.maintenance_mode ? 'End Maintenance' : 'Start Maintenance';
+      setText(scannerMaintenanceButton, status.maintenance_mode ? 'End Maintenance' : 'Start Maintenance');
       scannerMaintenanceButton.classList.toggle('danger-soft', Boolean(status.maintenance_mode));
     }
 
     async function loadScannerStatus() {
+      const request = ++scannerRequest;
       try {
         const response = await fetch('/scanner/status');
         if (!response.ok) throw new Error(await readErrorDetail(response));
-        renderScannerStatus(await response.json());
+        const status = await response.json();
+        if (request === scannerRequest) renderScannerStatus(status);
       } catch (error) {
-        scannerStatus.textContent = `Scanner status unavailable: ${error}`;
-        scannerHealth.textContent = 'No ClamAV health details are available.';
-        scannerStatusCard.classList.add('error');
+        if (request !== scannerRequest) return;
+        setText(scannerStatus, `Scanner status unavailable: ${error}`);
+        setText(scannerHealth, 'No ClamAV health details are available.');
+        scannerStatusCard.classList.toggle('error', true);
       }
     }
 
@@ -2156,6 +2194,7 @@
       scannerSlotsSelect.disabled = true;
       try {
         const status = await postJson('/scanner/slots', { slots });
+        ++scannerRequest;
         renderScannerStatus(status);
         flashJobsToolbarStatus(
           slots > Number(status.default_slots || 1)
@@ -2181,6 +2220,7 @@
           enabled: enable,
           reason: enable ? 'Operator requested maintenance from the UI' : null,
         });
+        ++scannerRequest;
         renderScannerStatus(status);
         flashJobsToolbarStatus(
           enable
@@ -2197,11 +2237,6 @@
 
     function sanitizeMagnetUri(value) {
       return String(value || '').trim().replace(/[),;\]>]+$/g, '');
-    }
-
-    function extractBtih(magnetUri) {
-      const match = String(magnetUri || '').match(btihPattern);
-      return match ? match[2].toLowerCase() : '';
     }
 
     function parseMagnetInput(rawValue) {
@@ -2223,18 +2258,17 @@
         }
 
         matches.forEach((magnetUri) => {
-          if (!btihPattern.test(magnetUri)) {
+          const hashes = [btihPattern, btmhPattern].map(pattern => magnetUri.match(pattern)?.[1].toLowerCase()).filter(Boolean);
+          if (!hashes.length) {
             invalidHashLines.push(lineIndex + 1);
             return;
           }
-          const infoHash = extractBtih(magnetUri);
-          const duplicateKey = infoHash || magnetUri.toLowerCase();
-          if (seenMagnets.has(duplicateKey)) {
+          if (hashes.some(hash => seenMagnets.has(hash))) {
             duplicateLines.push(lineIndex + 1);
             return;
           }
-          seenMagnets.add(duplicateKey);
-          magnets.push({ uri: magnetUri, line: lineIndex + 1, infoHash });
+          hashes.forEach(hash => seenMagnets.add(hash));
+          magnets.push({ uri: magnetUri, line: lineIndex + 1, infoHash: hashes[0] });
         });
       });
 
@@ -2249,7 +2283,7 @@
     function describeMagnet(magnet) {
       if (magnet.file) return magnet.file.name;
       const nameMatch = magnet.uri.match(/(?:^|[?&])dn=([^&]+)/i);
-      if (!nameMatch) return magnet.infoHash ? `BTIH ${magnet.infoHash}` : `Line ${magnet.line}`;
+      if (!nameMatch) return `${magnet.infoHash.length === 68 ? 'BTMH' : 'BTIH'} ${magnet.infoHash}`;
       try {
         return decodeURIComponent(nameMatch[1].replace(/\+/g, ' '));
       } catch (error) {
@@ -2818,6 +2852,7 @@
       checkbox.type = 'checkbox';
       checkbox.className = 'job-checkbox';
       checkbox.dataset.jobId = jobId;
+      checkbox.setAttribute('aria-label', `Select job ${jobId}`);
       checkbox.checked = checked;
       td.appendChild(checkbox);
       return td;
@@ -2829,7 +2864,7 @@
       const pill = document.createElement('span');
       pill.className = 'state-pill';
       pill.dataset.state = state || '';
-      pill.textContent = state === 'waiting_for_nas' ? 'Waiting for NAS mount' : formatFallback(state);
+      pill.textContent = state === 'waiting_for_nas' ? 'Waiting for NAS mount' : formatFallback(state).replaceAll('_', ' ');
       td.appendChild(pill);
       return td;
     }
@@ -2865,9 +2900,26 @@
       const result = document.createElement('p');
       result.textContent = [job.hook_error, job.hook_exit_code !== null && job.hook_exit_code !== undefined ? `Exit code: ${job.hook_exit_code}` : ''].filter(Boolean).join(' · ') || `${actionName} status is separate from the clean scan and final promotion result.`;
       details.append(result);
-      if (job.hook_output) {
-        const outputLabel = document.createElement('p'); outputLabel.textContent = `${actionName} output:`;
-        const output = document.createElement('pre'); output.textContent = job.hook_output; details.append(outputLabel, output);
+      if (['failed', 'interrupted', 'succeeded', 'cancelled'].includes(job.hook_status)) {
+        const showOutput = document.createElement('button');
+        showOutput.type = 'button';
+        showOutput.className = 'button-secondary';
+        showOutput.dataset.hookOutput = job.id;
+        showOutput.textContent = `View ${actionName.toLowerCase()} output`;
+        showOutput.hidden = !window.TISettings.isAdmin();
+        const output = document.createElement('pre');
+        showOutput.addEventListener('click', async () => {
+          showOutput.disabled = true;
+          try {
+            const data = await window.TISettings.hookOutput(job.id);
+            if (window.TISettings.isAdmin()) output.textContent = data.hook_output || 'No output recorded.';
+          } catch (error) {
+            if (window.TISettings.isAdmin()) output.textContent = String(error);
+          } finally {
+            showOutput.disabled = false;
+          }
+        });
+        details.append(showOutput, output);
       }
       if (['failed', 'interrupted'].includes(job.hook_status)) {
         const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'button-secondary';
@@ -2910,67 +2962,107 @@
       return details;
     }
 
-    function createActivityCell(job) {
+    async function copyErrorText(node) {
+      try {
+        await navigator.clipboard.writeText(node.textContent);
+        flashJobsToolbarStatus('Error copied.');
+      } catch {
+        // Clipboard access may be unavailable on a private LAN served over HTTP.
+        const selection = window.getSelection();
+        selection.selectAllChildren(node);
+        flashJobsToolbarStatus('Error selected. Use Copy or press Ctrl+C or ⌘C.');
+      }
+    }
+
+    function createActivityCell() {
       const td = document.createElement('td');
       td.className = 'cell-last-error';
-      const value = job.last_error || job.activity_summary || '-';
       const copy = document.createElement('div');
       copy.className = 'scan-activity-copy';
-      copy.textContent = value;
-      if (job.last_error) {
-        td.classList.add('activity-error');
-      } else if (job.activity_summary) {
-        td.classList.add('activity-detail');
+      const button = document.createElement('button');
+      button.className = 'button-secondary copy-error';
+      button.type = 'button';
+      button.textContent = 'Copy error';
+      button.addEventListener('click', () => copyErrorText(copy));
+      td.append(copy, button);
+      return td;
+    }
+
+    // Keep the error, action details and progress independent. A changing ETA
+    // should never detach a selection or reset an open action and its log.
+    const hookKeys = new WeakMap();
+    function updateActivityCell(td, job) {
+      const error = job.last_error && job.scan_failed_file
+        ? `${job.last_error} | file=${JSON.stringify(job.scan_failed_file)}` : job.last_error;
+      setText(td.firstElementChild, error || job.activity_summary || '-');
+      const button = td.querySelector('.copy-error');
+      if (button.hidden !== !job.last_error) button.hidden = !job.last_error;
+      td.classList.toggle('activity-error', Boolean(job.last_error));
+      td.classList.toggle('activity-detail', !job.last_error && Boolean(job.activity_summary));
+      const key = JSON.stringify([job.hook_status, job.hook_kind, job.hook_error, job.hook_exit_code,
+        job.hook_copy_relative_path, job.hook_copy_source_root, job.hook_destination, job.hook_attempts]);
+      if (hookKeys.get(td) !== key) {
+        const old = td.querySelector('.job-hook-result');
+        const details = createHookResult(job);
+        if (details) {
+          details.open = Boolean(old?.open);
+          if (old) old.replaceWith(details);
+          else button.after(details);
+        } else old?.remove();
+        hookKeys.set(td, key);
       }
-      td.appendChild(copy);
-      const hookResult = createHookResult(job); if (hookResult) td.append(hookResult);
 
       const hasProgress = job.scan_progress_percent !== null && job.scan_progress_percent !== undefined;
       const progress = Number(job.scan_progress_percent);
       const scanStates = ['scan_pending', 'scanning', 'scan_paused', 'scan_clean', 'promoting', 'scan_infected', 'quarantining_infected', 'deleting_infected'];
-      if (scanStates.includes(job.state) && hasProgress && Number.isFinite(progress)) {
-        td.classList.add('scan-activity');
-        const meta = document.createElement('div');
-        meta.className = 'scan-progress-meta';
-
-        const completedLabel = document.createElement('span');
-        const basis = Number(job.scan_total_bytes || 0) > 0 ? 'bytes checkpointed' : 'files checkpointed';
-        completedLabel.textContent = `${Math.min(Math.max(progress, 0), 100).toFixed(1)}% ${basis}`;
-        meta.appendChild(completedLabel);
-
-        const etaLabel = document.createElement('span');
-        const hasEta = job.scan_eta_seconds !== null && job.scan_eta_seconds !== undefined;
-        if (hasEta && Number.isFinite(Number(job.scan_eta_seconds))) {
-          etaLabel.textContent = `ETA ${formatDuration(job.scan_eta_seconds)} · ${job.scan_eta_confidence || 'low'} confidence`;
-        } else if (job.state === 'scanning') {
-          etaLabel.textContent = job.scan_eta_confidence === 'low' ? 'ETA suspended: current file is atypical' : 'Learning ETA';
-        } else {
-          etaLabel.textContent = `${job.scan_completed_files || 0}/${job.scan_total_files || 0} files`;
+      const showProgress = scanStates.includes(job.state) && hasProgress && Number.isFinite(progress);
+      td.classList.toggle('scan-activity', showProgress);
+      let meta = td.querySelector('.scan-progress-meta');
+      if (!showProgress) {
+        if (meta) {
+          meta.remove();
+          td.querySelector('.scan-progress-track').remove();
+          td.querySelector('.scan-current-note').remove();
         }
-        meta.appendChild(etaLabel);
-        td.appendChild(meta);
-
+        return;
+      }
+      if (!meta) {
+        meta = document.createElement('div');
+        meta.className = 'scan-progress-meta';
+        meta.append(document.createElement('span'), document.createElement('span'));
         const track = document.createElement('div');
-        track.className = `scan-progress-track${job.state === 'scanning' ? ' is-active' : ''}`;
+        track.className = 'scan-progress-track';
         track.setAttribute('role', 'progressbar');
         track.setAttribute('aria-label', 'Completed scan checkpoints');
         track.setAttribute('aria-valuemin', '0');
         track.setAttribute('aria-valuemax', '100');
-        track.setAttribute('aria-valuenow', String(Math.min(Math.max(progress, 0), 100)));
         const fill = document.createElement('div');
         fill.className = 'scan-progress-fill';
-        fill.style.width = `${Math.min(Math.max(progress, 0), 100)}%`;
         track.appendChild(fill);
-        td.appendChild(track);
-
-        if (job.state === 'scanning' && job.scan_current_file) {
-          const note = document.createElement('div');
-          note.className = 'scan-current-note';
-          note.textContent = 'Current file progress is indeterminate; the exact percentage advances only after that file is safely checkpointed.';
-          td.appendChild(note);
-        }
+        const note = document.createElement('div');
+        note.className = 'scan-current-note';
+        note.textContent = 'The percentage advances after each file is checkpointed.';
+        td.append(meta, track, note);
       }
-      return td;
+      const percent = Math.min(Math.max(progress, 0), 100);
+      const basis = Number(job.scan_total_bytes || 0) > 0 ? 'bytes checkpointed' : 'files checkpointed';
+      setText(meta.firstElementChild, `${percent.toFixed(1)}% ${basis}`);
+      let eta = `${job.scan_completed_files || 0}/${job.scan_total_files || 0} files`;
+      if (job.scan_eta_seconds != null && Number.isFinite(Number(job.scan_eta_seconds))) {
+        eta = `ETA ${formatDuration(job.scan_eta_seconds)} · ${job.scan_eta_confidence || 'low'} confidence`;
+      } else if (job.state === 'scanning') {
+        eta = job.scan_eta_confidence === 'low' ? 'ETA suspended: current file is atypical' : 'Learning ETA';
+      }
+      setText(meta.lastElementChild, eta);
+      const track = meta.nextElementSibling;
+      track.classList.toggle('is-active', job.state === 'scanning');
+      if (track.getAttribute('aria-valuenow') !== String(percent)) {
+        track.setAttribute('aria-valuenow', String(percent));
+        track.firstElementChild.style.width = `${percent}%`;
+      }
+      const note = track.nextElementSibling;
+      const hideNote = job.state !== 'scanning' || !job.scan_current_file;
+      if (note.hidden !== hideNote) note.hidden = hideNote;
     }
 
     function createFinalParentCell(job) {
@@ -3021,8 +3113,11 @@
         });
         if (!response.ok) throw new Error(await readErrorDetail(response));
         const updatedJob = await response.json();
+        // Ignore a read that started before this edit committed.
+        jobsRequest?.abort();
+        jobsETag = null;
         latestJobs = latestJobs.map(job => job.id === updatedJob.id ? updatedJob : job);
-        renderJobs(latestJobs);
+        renderJobs();
         finalDestinationDialog.close();
         flashJobsToolbarStatus(updatedJob.state === 'scan_paused'
           ? 'Final location saved. Scan remains paused with checkpoints preserved; choose Resume Scan when ready. Download staging and category are unchanged.'
@@ -3034,31 +3129,6 @@
         finalDestinationSaving = false;
         editFinalParentInput.disabled = finalDestinationSave.disabled = finalDestinationCancel.disabled = false;
       }
-    }
-
-    function compareJobsByCreatedAt(left, right) {
-      const leftMs = new Date(left.created_at || 0).getTime();
-      const rightMs = new Date(right.created_at || 0).getTime();
-      return jobsSortOrder === 'oldest' ? leftMs - rightMs : rightMs - leftMs;
-    }
-
-    function getDisplayedJobs() {
-      return latestJobs.filter((job) => {
-        const scanStates = ['scan_pending', 'scanning', 'scan_paused', 'scan_clean', 'promoting', 'scan_infected', 'quarantining_infected', 'deleting_infected'];
-        if (jobsFilter === 'scan_queue') return scanStates.includes(job.state);
-        if (jobsFilter === 'scan_paused') return job.state === 'scan_paused';
-        if (jobsFilter === 'failed') return job.state === 'error';
-        if (jobsFilter === 'completed') return ['done', 'infected_held', 'infected_quarantined', 'infected_deleted'].includes(job.state);
-        if (jobsFilter === 'downloading') {
-          return !scanStates.includes(job.state) && !['done', 'infected_held', 'infected_quarantined', 'infected_deleted', 'error'].includes(job.state);
-        }
-        return true;
-      }).sort(compareJobsByCreatedAt);
-    }
-
-    function pruneSelection() {
-      const visibleIds = new Set(latestJobs.map((job) => job.id));
-      selectedJobIds = new Set([...selectedJobIds].filter((jobId) => visibleIds.has(jobId)));
     }
 
     function countSelectedEligibleJobs(jobs) {
@@ -3077,8 +3147,6 @@
       const resumeScanEligible = jobs.filter(
         (job) => selectedJobIds.has(job.id) && job.state === 'scan_paused'
       ).length;
-      const failedJobs = latestJobs.filter((job) => job.state === 'error').length;
-      const completedJobs = latestJobs.filter((job) => ['done', 'infected_held', 'infected_quarantined', 'infected_deleted'].includes(job.state)).length;
       return {
         retryEligible,
         retryIneligibleSelected,
@@ -3087,13 +3155,11 @@
         scanNextEligible,
         pauseScanEligible,
         resumeScanEligible,
-        failedJobs,
-        completedJobs,
       };
     }
 
     function updateJobsToolbarState() {
-      const displayedJobs = getDisplayedJobs();
+      const displayedJobs = latestJobs;
       const displayedIds = displayedJobs.map((job) => job.id);
       const selectedVisibleCount = displayedIds.filter((jobId) => selectedJobIds.has(jobId)).length;
       const allVisibleSelected = displayedIds.length > 0 && selectedVisibleCount === displayedIds.length;
@@ -3109,22 +3175,20 @@
         scanNextEligible,
         pauseScanEligible,
         resumeScanEligible,
-        failedJobs,
-        completedJobs,
       } = countSelectedEligibleJobs(displayedJobs);
-      retrySelectedButton.disabled = retryEligible === 0;
-      moveSelectedToNasButton.disabled = moveNasEligible === 0;
-      deleteSelectedButton.disabled = deleteEligible === 0;
-      scanNextButton.disabled = scanNextEligible === 0;
-      pauseScanButton.disabled = pauseScanEligible === 0;
-      resumeScanButton.disabled = resumeScanEligible === 0;
-      retryFailedButton.disabled = failedJobs === 0;
-      clearCompletedButton.disabled = completedJobs === 0;
-      clearFailedButton.disabled = failedJobs === 0;
+      setDisabled(retrySelectedButton, retryEligible === 0);
+      setDisabled(moveSelectedToNasButton, moveNasEligible === 0);
+      setDisabled(deleteSelectedButton, deleteEligible === 0);
+      setDisabled(scanNextButton, scanNextEligible === 0);
+      setDisabled(pauseScanButton, pauseScanEligible === 0);
+      setDisabled(resumeScanButton, resumeScanEligible === 0);
+      setDisabled(retryFailedButton, failedJobs === 0);
+      setDisabled(clearCompletedButton, clearableJobs === 0);
+      setDisabled(clearFailedButton, failedJobs === 0);
 
       if (selectedVisibleCount === 0) {
         if (!jobsToolbarFlashTimer) {
-          setJobsToolbarStatus(`${displayedJobs.length} jobs shown. Select scan rows to prioritize, pause safely, or resume; every row can be forgotten without touching qBittorrent.`);
+          setJobsToolbarStatus(`${displayedJobs.length} jobs shown. Selected actions apply to this page. Clearing completed jobs keeps held infections and unresolved actions.`);
         }
         return;
       }
@@ -3134,46 +3198,106 @@
           ? ` Retry only applies to intake error rows; ${retryIneligibleSelected} selected active/non-error row${retryIneligibleSelected === 1 ? '' : 's'} will be skipped.`
           : '';
         setJobsToolbarStatus(
-          `${selectedVisibleCount} selected. Prioritize: ${scanNextEligible}. Pause: ${pauseScanEligible}. Resume: ${resumeScanEligible}. Retry: ${retryEligible}. NAS staging eligible: ${moveNasEligible}. Forget: ${deleteEligible}.${skippedRetryText}`
+          `${selectedVisibleCount} selected on this page. Prioritize: ${scanNextEligible}. Pause: ${pauseScanEligible}. Resume: ${resumeScanEligible}. Retry: ${retryEligible}. NAS staging eligible: ${moveNasEligible}. Forget: ${deleteEligible}.${skippedRetryText}`
         );
       }
     }
 
-    function renderJobs(jobs) {
-      const openHookResults = new Set([...jobsTbody.querySelectorAll('.job-hook-result[open]')].map(node => node.dataset.jobId));
-      jobsTbody.innerHTML = '';
-      const sortedJobs = getDisplayedJobs();
-
-      if (!Array.isArray(sortedJobs) || sortedJobs.length === 0) {
-        const row = document.createElement('tr');
-        row.className = 'empty-row';
-        const cell = document.createElement('td');
-        cell.colSpan = 8;
-        cell.textContent = latestJobs.length ? 'No jobs match this view.' : 'No jobs yet.';
-        row.appendChild(cell);
-        jobsTbody.appendChild(row);
-        updateJobsToolbarState();
-        return;
+    // Only rebuild a cell when an input to its displayed content changes.
+    // Keep these keys separate from the HTML, which may include untrusted names.
+    const cellKeys = new WeakMap();
+    function syncJobRow(row, job, selection) {
+      const selected = selectedJobIds.has(job.id);
+      row.classList.toggle('row-selected', selected);
+      if (!row.cells.length) {
+        row.dataset.jobId = job.id;
+        row.append(createCheckboxCell(job.id, selected), createCell(job.id, 'mono cell-id'));
       }
+      const checkbox = row.cells[0].firstElementChild;
+      if (checkbox.checked !== selected) checkbox.checked = selected;
 
-      sortedJobs.forEach((job) => {
-        const row = document.createElement('tr');
-        const isSelected = selectedJobIds.has(job.id);
-        if (isSelected) row.className = 'row-selected';
-        row.appendChild(createCheckboxCell(job.id, isSelected));
-        row.appendChild(createCell(job.id, 'mono cell-id'));
-        row.appendChild(createCell(job.torrent_name || job.torrent_file_name, 'cell-name'));
-        row.appendChild(createStateCell(job.state));
-        row.appendChild(createFinalParentCell(job));
-        row.appendChild(createStageCell(job));
-        row.appendChild(createCell(job.qbt_hash, 'mono cell-hash'));
-        row.appendChild(createActivityCell(job));
-        const hookResult = row.querySelector('.job-hook-result'); if (hookResult) hookResult.open = openHookResults.has(job.id);
-        jobsTbody.appendChild(row);
-      });
+      function canUpdate(cell) {
+        if (!cell || !selection?.containsNode(cell, true)) return true;
+        deferredSelection = true;
+        return false;
+      }
+      function syncCell(index, values, build) {
+        const cell = row.cells[index];
+        const key = JSON.stringify(values);
+        if (cellKeys.get(cell) === key || !canUpdate(cell)) return;
+        const replacement = build();
+        cellKeys.set(replacement, key);
+        if (cell) cell.replaceWith(replacement);
+        else row.append(replacement);
+      }
+      const name = job.torrent_name || job.torrent_file_name;
+      syncCell(2, [name], () => createCell(name, 'cell-name'));
+      syncCell(3, [job.state], () => createStateCell(job.state));
+      syncCell(4, [job.final_parent, job.can_edit_final_destination, job.can_edit_final_destination && name],
+        () => createFinalParentCell(job));
+      syncCell(5, [job.staging_actual || job.staging_preference, job.nas_staging_id, job.nas_staging_label, job.nas_staging_path],
+        () => createStageCell(job));
+      syncCell(6, [job.qbt_hash], () => createCell(job.qbt_hash, 'mono cell-hash'));
+      if (!row.cells[7]) row.append(createActivityCell());
+      if (canUpdate(row.cells[7])) updateActivityCell(row.cells[7], job);
+    }
 
+    function renderJobs() {
+      const selection = window.getSelection();
+      const range = selection && !selection.isCollapsed && selection.containsNode(jobsTbody, true) ? selection : null;
+      deferredSelection = false;
+      const rows = new Map([...jobsTbody.rows].map(row => [row.dataset.jobId, row]));
+      const ids = new Set(latestJobs.map(job => job.id));
+      if (!latestJobs.length) ids.add(undefined); // the single empty-state row
+      for (const [id, row] of rows) {
+        if (ids.has(id)) continue;
+        if (range?.containsNode(row, true)) {
+          // A selected row fell out of this page. Leave it in place until copied.
+          deferredSelection = true;
+          return;
+        }
+      }
+      for (const [id, row] of rows) {
+        if (!ids.has(id)) row.remove();
+      }
+      if (!latestJobs.length) {
+        const row = rows.get(undefined) || jobsTbody.insertRow();
+        if (!row.cells.length) {
+          row.className = 'empty-row';
+          row.insertCell().colSpan = 8;
+        }
+        setText(row.cells[0], jobsFilter === 'all' ? 'No jobs yet.' : 'No jobs match this view.');
+      }
+      // Do not reappend existing rows. Reparenting alone can clear selections.
+      let next = jobsTbody.firstElementChild;
+      for (const job of latestJobs) {
+        const row = rows.get(job.id) || document.createElement('tr');
+        syncJobRow(row, job, range);
+        if (row !== next) jobsTbody.insertBefore(row, next);
+        next = row.nextElementSibling;
+      }
       updateJobsToolbarState();
     }
+
+    document.addEventListener('selectionchange', () => {
+      if (!deferredSelection) return;
+      const selection = window.getSelection();
+      if (selection.isCollapsed || !selection.containsNode(jobsTbody, true)) renderJobs();
+    });
+
+    function updateScrollButtons() {
+      const end = jobsScroll.scrollWidth - jobsScroll.clientWidth;
+      document.getElementById('jobs-scroll-controls').hidden = end <= 1;
+      setDisabled(jobsLeft, jobsScroll.scrollLeft <= 1);
+      setDisabled(jobsRight, jobsScroll.scrollLeft >= end - 1);
+      setDisabled(jobsActivity, jobsRight.disabled);
+    }
+    jobsLeft.addEventListener('click', () => jobsScroll.scrollBy({left: -jobsScroll.clientWidth * 0.8}));
+    jobsRight.addEventListener('click', () => jobsScroll.scrollBy({left: jobsScroll.clientWidth * 0.8}));
+    jobsActivity.addEventListener('click', () => jobsScroll.scrollLeft = jobsScroll.scrollWidth);
+    jobsScroll.addEventListener('scroll', updateScrollButtons, {passive: true});
+    new ResizeObserver(updateScrollButtons).observe(jobsScroll);
+    updateScrollButtons();
 
     async function loadCategories() {
       try {
@@ -3223,9 +3347,9 @@
         const downTotal = formatBytes(Number(transfer.dl_info_data || 0));
         const upTotal = formatBytes(Number(transfer.up_info_data || 0));
         const status = transfer.connection_status ? ` · ${transfer.connection_status}` : '';
-        qbtTransferSummary.textContent = `Down ${downSpeed}/s · Up ${upSpeed}/s · Session ${downTotal} down / ${upTotal} up${status}`;
+        setText(qbtTransferSummary, `Down ${downSpeed}/s · Up ${upSpeed}/s · Session ${downTotal} down / ${upTotal} up${status}`);
       } catch (error) {
-        qbtTransferSummary.textContent = 'Transfer status unavailable.';
+        setText(qbtTransferSummary, 'Transfer status unavailable.');
       }
     }
 
@@ -3247,23 +3371,51 @@
       } catch (error) {}
     }
 
-    async function loadJobs({ silent = false } = {}) {
-      if (jobsRequestInFlight) return;
-      jobsRequestInFlight = true;
-      if (!silent) jobsMeta.textContent = 'Refreshing jobs...';
-
+    async function loadJobs({ silent = false, poll = false } = {}) {
+      // A slow poll must not overwrite newer edits, a page change or a refresh.
+      if (poll && jobsRequest) return;
+      jobsRequest?.abort();
+      const request = new AbortController();
+      jobsRequest = request;
+      if (!silent) setText(jobsMeta, 'Refreshing jobs…');
+      const query = new URLSearchParams({limit: pageSize, offset: jobsOffset, sort: jobsSortOrder, filter: jobsFilter});
+      const live = 'Checking for changes every 5 seconds.';
       try {
-        const jobsRes = await fetch('/jobs');
-        if (!jobsRes.ok) throw new Error(`HTTP ${jobsRes.status}`);
-        latestJobs = await jobsRes.json();
-        pruneSelection();
-        renderJobs(latestJobs);
-        jobsMeta.textContent = `Auto-refreshing every 5s. Last updated ${new Date().toLocaleTimeString()}. Swipe sideways on narrow screens to view all columns.`;
+        const headers = jobsETag ? {'If-None-Match': jobsETag} : {};
+        const response = await fetch('/jobs?' + query, {signal: request.signal, headers, cache: 'no-store'});
+        if (request.signal.aborted) return;
+        if (response.status === 304) {
+          setText(jobsMeta, live);
+          return;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const page = await response.json();
+        if (request.signal.aborted) return;
+        const total = Number(response.headers.get('X-Total-Count') ?? page.length);
+        if (!page.length && jobsOffset > 0 && jobsOffset >= total) {
+          return goToPage(Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize);
+        }
+        failedJobs = Number(response.headers.get('X-Failed-Count'));
+        clearableJobs = Number(response.headers.get('X-Clearable-Count'));
+        latestJobs = page;
+        renderJobs();
+        setText(jobsRange, total ? `${jobsOffset + 1}–${jobsOffset + page.length} of ${total}` : '0 jobs');
+        setDisabled(jobsPrevious, jobsOffset === 0);
+        setDisabled(jobsNext, jobsOffset + page.length >= total);
+        jobsETag = response.headers.get('ETag');
+        setText(jobsMeta, live);
       } catch (error) {
-        jobsMeta.textContent = 'Job refresh failed. The existing table is still shown.';
+        if (!request.signal.aborted) setText(jobsMeta, 'Job refresh failed. Showing the last available results.');
       } finally {
-        jobsRequestInFlight = false;
+        if (jobsRequest === request) jobsRequest = null;
       }
+    }
+
+    function goToPage(offset) {
+      jobsOffset = offset;
+      jobsETag = null;
+      jobsScroll.scrollTop = 0;
+      return loadJobs();
     }
 
     async function postJson(url, payload = {}) {
@@ -3294,6 +3446,7 @@
       try {
         const result = await postJson(url, payload);
         dropSelection([...(result.processed_ids || []), ...(result.failed_ids || [])]);
+        renderJobs();
         await Promise.all([loadJobs({ silent: true }), loadScannerStatus()]);
         flashJobsToolbarStatus(formatBulkResult(label, result), Boolean(result.failed));
       } catch (error) {
@@ -3302,7 +3455,7 @@
     }
 
     function getSelectedJobIds() {
-      const displayedIds = new Set(getDisplayedJobs().map((job) => job.id));
+      const displayedIds = new Set(latestJobs.map((job) => job.id));
       return [...selectedJobIds].filter((jobId) => displayedIds.has(jobId));
     }
 
@@ -3322,7 +3475,7 @@
       const parsed = parseMagnetInput(magnetInput.value);
       const parseErrors = [];
       if (parsed.invalidLines.length) parseErrors.push(`lines without a magnet: ${parsed.invalidLines.join(', ')}`);
-      if (parsed.invalidHashLines.length) parseErrors.push(`lines without a valid BTIH hash: ${parsed.invalidHashLines.join(', ')}`);
+      if (parsed.invalidHashLines.length) parseErrors.push(`lines without a valid BTIH or v2 BTMH hash: ${parsed.invalidHashLines.join(', ')}`);
       if (parsed.duplicateLines.length) parseErrors.push(`duplicate magnet lines: ${parsed.duplicateLines.join(', ')}`);
       if (parseErrors.length) {
         setFormStatus(`Fix bulk magnet input first (${parseErrors.join('; ')}).`, true);
@@ -3518,22 +3671,24 @@
     });
     scannerSlotsSelect.addEventListener('change', updateScannerSlots);
     scannerMaintenanceButton.addEventListener('click', updateScannerMaintenance);
+    jobsPrevious.addEventListener('click', () => goToPage(Math.max(0, jobsOffset - pageSize)));
+    jobsNext.addEventListener('click', () => goToPage(jobsOffset + pageSize));
     jobsSortSelect.addEventListener('change', () => {
       jobsSortOrder = jobsSortSelect.value;
-      renderJobs(latestJobs);
+      goToPage(0);
     });
     jobsFilterSelect.addEventListener('change', () => {
       jobsFilter = jobsFilterSelect.value;
-      renderJobs(latestJobs);
+      goToPage(0);
     });
     selectAllJobsCheckbox.addEventListener('change', () => {
-      const displayedJobs = getDisplayedJobs();
+      const displayedJobs = latestJobs;
       if (selectAllJobsCheckbox.checked) {
         displayedJobs.forEach((job) => selectedJobIds.add(job.id));
       } else {
         displayedJobs.forEach((job) => selectedJobIds.delete(job.id));
       }
-      renderJobs(latestJobs);
+      renderJobs();
     });
     jobsTbody.addEventListener('change', (event) => {
       const target = event.target;
@@ -3545,7 +3700,7 @@
       } else {
         selectedJobIds.delete(jobId);
       }
-      renderJobs(latestJobs);
+      renderJobs();
     });
     jobsTbody.addEventListener('click', event => {
       const button = event.target.closest('[data-edit-final-destination]');
@@ -3597,11 +3752,10 @@
       });
     });
     retryFailedButton.addEventListener('click', () => {
-      const failedIds = latestJobs.filter((job) => job.state === 'error').map((job) => job.id);
-      if (failedIds.length === 0) return;
+      if (!failedJobs) return;
       runBulkAction({
-        url: '/jobs/bulk-retry',
-        payload: { job_ids: failedIds },
+        url: '/jobs/retry-failed',
+        confirmMessage: `Retry all ${failedJobs} failed jobs across all pages and views?`,
         label: 'Retry all failed',
       });
     });
@@ -3618,14 +3772,14 @@
     clearCompletedButton.addEventListener('click', () => {
       runBulkAction({
         url: '/jobs/clear-completed',
-        confirmMessage: 'Clear completed jobs from the intake history?',
+        confirmMessage: `Clear ${clearableJobs} completed jobs across all pages and views? Held infections and unresolved copy or script actions will stay in history. Files and torrents are unchanged.`,
         label: 'Clear completed',
       });
     });
     clearFailedButton.addEventListener('click', () => {
       runBulkAction({
         url: '/jobs/clear-failed',
-        confirmMessage: 'Clear failed jobs from the intake history?',
+        confirmMessage: `Clear ${failedJobs} failed jobs across all pages and views? This removes saved diagnostics and retry options. Files and torrents are unchanged.`,
         label: 'Clear failed',
       });
     });
@@ -3637,16 +3791,14 @@
       mobileHeroMediaQuery.addListener(syncHeroDetailsForViewport);
     }
 
+    loadJobs();
     loadQbtTransferInfo();
     loadScannerStatus();
-    Promise.all([loadCategories(), loadCustomTags(), loadKnownFinalPaths()]).then(() => {
-      loadFinalPathSuggestions();
-      loadJobs();
-      jobsRefreshTimer = setInterval(() => {
-        loadJobs({ silent: true });
-        loadScannerStatus();
-      }, 5000);
-    });
+    Promise.all([loadCategories(), loadCustomTags(), loadKnownFinalPaths()]).then(() => loadFinalPathSuggestions());
+    setInterval(() => {
+      loadJobs({ silent: true, poll: true });
+      loadScannerStatus();
+    }, 5000);
     setInterval(loadQbtTransferInfo, 10000);
   </script>
 </body>

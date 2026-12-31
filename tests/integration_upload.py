@@ -54,12 +54,12 @@ def main():
 
             import app.main as application
             Base.metadata.create_all(engine)
-            application.service.settings = Settings(_env_file=None, local_staging_root=str(root / "staging"))
+            (root / "staging").mkdir()
+            application.service.settings = Settings(_env_file=None, local_staging_root=str(root / "staging"),
+                                                    local_free_space_buffer_gib=0)
             application.service.qbt = QbtService.__new__(QbtService)
             application.service.qbt._with_client = lambda operation: operation(client)
-            # This test checks the submission transport and durability. Staging
-            # scheduling/scanning are tested independently; no worker is started.
-            application.service._evaluate_staging_now = lambda db, job: None
+            # Use the actual local admission check on this small test tmpfs.
 
             def database():
                 with Session(engine) as db:

@@ -189,6 +189,10 @@ window.TISettings = (() => {
       ? `Intake paused · ${controller.drained ? 'drained, ready for maintenance' : 'waiting for workers to stop'}. ${controller.reason || ''}`
       : 'Intake is running. Editing fields does not change active settings until you save and restart.';
     document.querySelectorAll('[data-retry-hook], [data-cancel-copy]').forEach(button => { button.hidden = !token; button.disabled = locked || !controller.paused || !controller.drained; });
+    document.querySelectorAll('[data-hook-output]').forEach(button => {
+      button.hidden = !token;
+      if (!token) button.nextElementSibling.textContent = '';
+    });
   }
 
   function clearErrors() {
@@ -272,7 +276,11 @@ window.TISettings = (() => {
     renderNasEditor(); renderCopyRules();
     clears.forEach(box => { box.checked = false; });
     const size = state.backup.database_bytes;
-    el('backup-database-size').textContent = `${size === null ? 'Database size unavailable' : `Database: ${(size / 1048576).toFixed(2)} MiB`}. Portable backup limit: ${state.backup.database_limit_bytes / 1048576} MiB; this is not a torrent-size limit.`;
+    const limit = state.backup.database_limit_bytes;
+    const warning = size > limit ? ' Portable backup limit exceeded. Use an offline backup.'
+      : size >= limit * 0.8 ? ' Approaching the portable backup limit. Back up now and review retained jobs.' : '';
+    el('backup-database-size').textContent = `${size === null ? 'Database size unavailable' : `Database: ${(size / 1048576).toFixed(2)} MiB`}. Portable backup limit: ${limit / 1048576} MiB.${warning}`;
+    el('backup-database-size').classList.toggle('error', Boolean(warning));
     updateControls();
   }
   async function action(operation) {
@@ -418,6 +426,14 @@ window.TISettings = (() => {
   return {filter, onOpen: () => refreshStatus().catch(showError),
     canRetryHook: () => Boolean(token) && !busy && controller.paused && controller.drained && !controller.restart_required,
     isAdmin: () => Boolean(token),
+    hookOutput: async jobId => {
+      const authorized = token;
+      if (!authorized) throw new Error('Unlock administration to view action output.');
+      const response = await request(`/admin/jobs/${encodeURIComponent(jobId)}/output`);
+      const result = await response.json();
+      if (token !== authorized) throw new Error('Administration locked.');
+      return result;
+    },
     retryHook: async jobId => {
       if (!token) throw new Error('Unlock administration in Settings before retrying a post-promotion action.');
       return post(`/admin/jobs/${encodeURIComponent(jobId)}/retry-hook`);

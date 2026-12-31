@@ -333,6 +333,9 @@ class QbtService:
     def list_torrents(self):
         return self._with_client(lambda client: list(client.torrents_info()))
 
+    def get_files(self, torrent_hash: str):
+        return self._with_client(lambda client: list(client.torrents_files(torrent_hash=torrent_hash)))
+
     def transfer_info(self) -> dict[str, object]:
         def operation(client: qbittorrentapi.Client) -> dict[str, object]:
             response = client._request(

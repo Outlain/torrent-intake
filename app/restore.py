@@ -12,8 +12,25 @@ import tempfile
 from uuid import uuid4
 
 from .backup import CHUNK, MAX_DATABASE_BYTES, check_database, database_path, decrypt_archive, file_digest, snapshot_database, unpack_backup
-from .config import Settings
+from .config import Settings, environment_settings
 from .state_files import read_private, sync_directory, write_json, write_private
+
+
+class RestoreSettingsConflict(ValueError):
+    """Safe for the admin API. Never include imported configuration values."""
+
+
+def _validate_effective_settings(values: dict) -> None:
+    overrides = environment_settings()
+    try:
+        # Startup gives environment values priority over the restored file.
+        Settings(**{**values, **overrides})
+    except ValueError:
+        names = ", ".join(sorted("TI_" + key.upper() for key in overrides if key in Settings.model_fields))
+        raise RestoreSettingsConflict(
+            "Restore settings conflict with this deployment. Check the receiving overrides "
+            f"({names or 'none'}) before restarting. Existing data was not replaced."
+        ) from None
 
 
 def stage_restore(upload: Path, directory: Path, settings: Settings, passphrase: str) -> dict:
@@ -40,6 +57,7 @@ def stage_restore(upload: Path, directory: Path, settings: Settings, passphrase:
     values["data_dir"] = settings.data_dir
     values["database_url"] = settings.database_url
     restored = Settings(**values)
+    _validate_effective_settings(restored.model_dump())
     write_json(staged / "settings.json", {"schema_version": 1, "settings": restored.model_dump(mode="json")})
     identifier = uuid4().hex
     manifest = {
@@ -89,6 +107,8 @@ def apply_pending_restore(settings: Settings) -> None:
         source = pending / name
         if source.is_symlink() or file_digest(source) != manifest.get("hashes", {}).get(name):
             raise ValueError("Staged restore changed after validation")
+    # Deployment overrides may have changed between upload and restart.
+    _validate_effective_settings(json.loads(read_private(pending / "settings.json"))["settings"])
     check_database(pending / "torrent_intake.db")
     required_space = (pending / "torrent_intake.db").stat().st_size + 32 * CHUNK
     for suffix in ("", "-wal", "-shm"):

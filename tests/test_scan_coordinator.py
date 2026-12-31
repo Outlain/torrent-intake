@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import tempfile
 import unittest
@@ -108,6 +109,7 @@ class ScanCheckpointTests(unittest.TestCase):
             scan_file = db.scalar(select(ScanFile).where(ScanFile.job_id == job.id))
             self.assertIsNotNone(scan_file)
             scan_file.status = "clean"
+            scan_file.content_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
             scan_file.scanned_at = datetime.utcnow()
             run.completed_files = 1
             run.completed_bytes = scan_file.size_bytes

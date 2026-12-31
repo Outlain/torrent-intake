@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -12,11 +13,14 @@ from statistics import fmean
 from uuid import uuid4
 
 from sqlalchemy import delete, func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from .config import get_settings
 from .db import SessionLocal
 from .event_writer import emit_event
+from .integrity import (
+    InventoryMismatch, checkpoint_identity, content_digest, validate_selected_files, verify_inventory,
+)
 from .models import Job, ScanFile, ScanRun, ScannerControl
 from .qbt import QbtService
 from .torrent_guard import TorrentSafetyGuard
@@ -26,6 +30,7 @@ from .scanner import (
     ScannerDefinitionsStale,
     ScannerIdentity,
     ScannerPolicyError,
+    ScannerReviewError,
     ScannerService,
     ScannerUnavailable,
     parse_scanner_version,
@@ -55,6 +60,7 @@ class ScanCoordinator:
         self.qbt = QbtService()
         self.scanner = ScannerService()
         self.guard = TorrentSafetyGuard()
+        self.promotion_stop = threading.Event()
         self.logger = logging.getLogger(__name__)
 
     def ensure_control(self, db: Session) -> ScannerControl:
@@ -146,10 +152,48 @@ class ScanCoordinator:
                         scan_duration_seconds=None,
                     )
                 )
+            elif job.state == "scan_pending" and run.pause_requested and not run.worker_id:
+                # Older releases stranded these rows after a retryable failure.
+                job.state = "scan_paused"
+                job.updated_at = now
+                run.next_attempt_at = None
             elif job.state == "scan_pending" and run.queued_at is None:
                 run.queued_at = now
 
         db.commit()
+        self._deliver_threat_events(db)
+
+    def _deliver_threat_events(self, db: Session, *, file_id: int | None = None) -> None:
+        """Retry persisted findings even when scans are paused or their jobs are terminal."""
+        try:
+            due = select(ScanFile, ScanRun.root_path, Job.qbt_hash).join(
+                ScanRun, ScanRun.job_id == ScanFile.job_id
+            ).join(Job, Job.id == ScanFile.job_id).where(
+                ScanFile.status == "infected", ScanFile.threat_event_due_at <= datetime.utcnow(),
+            )
+            if file_id is not None:
+                due = due.where(ScanFile.id == file_id)
+            rows = db.execute(due.order_by(ScanFile.threat_event_due_at).limit(20)).all()
+            for item, root, torrent_hash in rows:
+                # Use the original scan path even if qB has since quarantined the file.
+                source = Path(root) / item.relative_path
+                try:
+                    emit_event(
+                        "threat_detected", "critical", "Malware detected in torrent intake",
+                        event_id=f"{item.job_id}-threat-{item.id}", source_path=str(source),
+                        threat_name=item.threat_name or "unknown", action_success=False,
+                        job_id=item.job_id, torrent_hash=torrent_hash,
+                    )
+                except Exception:
+                    self.logger.exception("Threat notification pending for job %s", item.job_id)
+                    item.threat_event_due_at = datetime.utcnow() + timedelta(seconds=30)
+                else:
+                    item.threat_event_due_at = None
+            if rows:
+                db.commit()
+        except Exception:
+            db.rollback()
+            self.logger.exception("Could not deliver queued threat events, will retry")
 
     def claim_jobs(self, db: Session, scheduler_id: str) -> list[ScanClaim]:
         self.recover_interrupted_scans(db)
@@ -365,6 +409,9 @@ class ScanCoordinator:
                         )
                         if Path(run.root_path or "").resolve() != verified_content:
                             raise RuntimeError("torrent content path changed during scanning")
+                        files = self.qbt.get_files(job.qbt_hash)
+                        scanned = self._clean_checkpoints(db, job, run)
+                        validate_selected_files(torrent, verified_content, files, scanned)
                         self._finish_clean_scan(db, job, run)
                         return
 
@@ -384,19 +431,20 @@ class ScanCoordinator:
                     db.add_all([scan_file, run])
                     db.commit()
 
+                    expected = checkpoint_identity(scan_file)
                     result = self.scanner.scan_path(
                         str(absolute_path),
                         identity=identity,
                         heartbeat=lambda: self._heartbeat(claim, stop_event),
                         should_stop=stop_event.is_set,
-                        expected_file_identity=(
-                            int(scan_file.device),
-                            int(scan_file.inode),
-                            scan_file.size_bytes,
-                            scan_file.mtime_ns,
-                            int(scan_file.ctime_ns),
-                        ),
+                        expected_file_identity=expected,
                     )
+                    digest = None
+                    if not result.infected:
+                        digest = result.content_sha256 or content_digest(
+                            absolute_path, expected, heartbeat=lambda: self._heartbeat(claim, stop_event),
+                            should_stop=stop_event.is_set,
+                        )
 
                     db.expire_all()
                     job = db.get(Job, claim.job_id)
@@ -406,6 +454,7 @@ class ScanCoordinator:
                         raise ScanInterrupted("scan tracking was removed or reclaimed")
 
                     scan_file.status = "infected" if result.infected else "clean"
+                    scan_file.content_sha256 = digest
                     scan_file.threat_name = result.threat_name
                     scan_file.scanner_version = result.identity.raw_version
                     scan_file.engine_version = result.identity.engine_version
@@ -434,19 +483,13 @@ class ScanCoordinator:
                         job.state = "scan_infected"
                         job.updated_at = datetime.utcnow()
                         self._release_lease(run)
-                        emit_event(
-                            "threat_detected",
-                            "critical",
-                            "Malware detected in torrent intake",
-                            event_id=f"{job.id}-threat-{scan_file.id}",
-                            source_path=str(absolute_path),
-                            threat_name=job.threat_name,
-                            action_success=False,
-                            job_id=job.id,
-                            torrent_hash=job.qbt_hash,
-                        )
+                        # Commit the finding AND its delivery request first. A
+                        # missing event volume must never roll back a detection.
+                        notice_id = scan_file.id
+                        scan_file.threat_event_due_at = datetime.utcnow()
                         db.add_all([job, run])
                         db.commit()
+                        self._deliver_threat_events(db, file_id=notice_id)
                         return
 
                     db.commit()
@@ -475,8 +518,7 @@ class ScanCoordinator:
             except (ScannerUnavailable, ScannerDefinitionsStale, StorageUnavailable) as exc:
                 self._defer_claim(db, claim, str(exc), retry_after_seconds=30)
             except ScannerPolicyError as exc:
-                self.logger.error("Scanner policy rejected job %s: %s", claim.job_id, exc)
-                self._handle_policy_failure(db, claim, str(exc))
+                self._handle_policy_failure(db, claim, exc)
             except ScanInterrupted as exc:
                 self._handle_interruption(db, claim, str(exc))
             except Exception as exc:
@@ -568,12 +610,31 @@ class ScanCoordinator:
             run.job_id: run
             for run in db.scalars(select(ScanRun).where(ScanRun.job_id.in_([job.id for job in jobs])))
         }
-        queued = [
-            job for job in jobs
-            if job.state == "scan_pending" and job.id in runs
-        ]
-        queued.sort(key=lambda job: self._queue_sort_key(job, runs[job.id], datetime.utcnow()))
-        positions = {job.id: index + 1 for index, job in enumerate(queued)}
+        positions = {}
+        if any(job.state == "scan_pending" for job in jobs):
+            # Queue rank is global even when the UI requests one filtered page.
+            queued = db.execute(
+                select(Job, ScanRun).join(ScanRun, ScanRun.job_id == Job.id)
+                .where(Job.state == "scan_pending")
+                .options(load_only(Job.id, Job.created_at, Job.updated_at, Job.size_bytes),
+                         load_only(ScanRun.job_id, ScanRun.priority, ScanRun.total_bytes, ScanRun.queued_at))
+            ).all()
+            now = datetime.utcnow()
+            queued.sort(key=lambda pair: self._queue_sort_key(*pair, now))
+            positions = {job.id: index for index, (job, _) in enumerate(queued, 1)}
+
+        # Pre-upgrade holds kept the filename on the checkpoint only. Recover
+        # it for display without rewriting history or guessing a stream name.
+        held = [job.id for job in jobs if job.state == "error" and job.id in runs
+                and runs[job.id].verdict == "error" and job.last_error and " | file=" not in job.last_error]
+        failed_files = {}
+        if held:
+            for job_id, relative in db.execute(
+                select(ScanFile.job_id, ScanFile.relative_path)
+                .where(ScanFile.job_id.in_(held), ScanFile.status == "error")
+            ):
+                name = Path(runs[job_id].root_path or "").name if relative == "." else relative
+                failed_files[job_id] = name if job_id not in failed_files else None
 
         for job in jobs:
             run = runs.get(job.id)
@@ -589,6 +650,7 @@ class ScanCoordinator:
             job.scan_queue_position = positions.get(job.id)
             job.scan_attempts = run.attempts if run else 0
             job.scan_last_error = run.last_error if run else None
+            job.scan_failed_file = failed_files.get(job.id)
             job.scan_progress_percent = self._progress_percent(run)
             job.scan_eta_seconds = None
             job.scan_eta_confidence = None
@@ -629,18 +691,19 @@ class ScanCoordinator:
                 or run.policy_version != identity.policy_version
             )
         )
-        if root_changed:
-            db.execute(delete(ScanFile).where(ScanFile.job_id == job.id))
-            db.flush()
-
         existing = {
             item.relative_path: item
             for item in db.scalars(select(ScanFile).where(ScanFile.job_id == job.id))
         }
         current_paths = {relative_path for relative_path, *_ in manifest}
-        for relative_path, item in existing.items():
-            if relative_path not in current_paths:
-                db.delete(item)
+        missing = existing.keys() - current_paths
+        if missing:
+            raise InventoryMismatch(
+                f"{len(missing)} previously tracked file(s) missing, including {min(missing)!r}. "
+                "Check storage and force recheck before retrying."
+            )
+        if not current_paths:
+            raise InventoryMismatch("Empty scan manifest. Check storage and force recheck before retrying.")
 
         for relative_path, size_bytes, mtime_ns, ctime_ns, device, inode in manifest:
             item = existing.get(relative_path)
@@ -663,7 +726,9 @@ class ScanCoordinator:
                 or item.ctime_ns != ctime_ns
                 or item.device != device
                 or item.inode != inode
+                or root_changed
                 or version_changed
+                or (item.status == "clean" and not item.content_sha256)
                 or item.status not in {"pending", "clean"}
             ):
                 item.size_bytes = size_bytes
@@ -672,6 +737,7 @@ class ScanCoordinator:
                 item.device = device
                 item.inode = inode
                 item.status = "pending"
+                item.content_sha256 = None
                 item.threat_name = None
                 item.scanned_at = None
                 item.scanner_version = None
@@ -781,6 +847,7 @@ class ScanCoordinator:
             scan_file.device = stat.st_dev
             scan_file.inode = stat.st_ino
             scan_file.status = "pending"
+            scan_file.content_sha256 = None
             scan_file.scanned_at = None
             scan_file.scanner_version = None
             scan_file.engine_version = None
@@ -790,6 +857,65 @@ class ScanCoordinator:
             scan_file.scan_method = None
             scan_file.scan_started_at = None
             scan_file.scan_duration_seconds = None
+
+    @staticmethod
+    def _clean_checkpoints(db: Session, job: Job, run: ScanRun) -> list[ScanFile]:
+        scanned = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
+        if (not scanned or len(scanned) != run.total_files or run.completed_files != run.total_files
+                or sum(item.size_bytes for item in scanned) != run.total_bytes
+                or run.completed_bytes != run.total_bytes
+                or any(item.status != "clean" or not item.content_sha256 for item in scanned)):
+            raise InventoryMismatch("Missing or incomplete clean checkpoints. Rescan required.")
+        return scanned
+
+    def verify_promotion(
+        self, db: Session, job: Job, torrent, content: Path, qbt: QbtService, *, moved: bool,
+    ) -> bool:
+        """Recheck before issuing the move, and before accepting its destination."""
+        stopped = self.promotion_stop.is_set
+
+        def inventory():
+            return {name: (device, inode, size, mtime, ctime)
+                    for name, size, mtime, ctime, device, inode in self._filesystem_manifest(
+                        content, heartbeat=lambda: not stopped()
+                    )}
+
+        if stopped():
+            return False
+        run = db.get(ScanRun, job.id)
+        try:
+            if not run or run.verdict != "clean" or not job.scan_completed_at:
+                raise InventoryMismatch("No completed clean scan. Rescan required.")
+            if not moved and run.root_path != str(content):
+                raise InventoryMismatch("Torrent staging path changed after scanning")
+            scanned = self._clean_checkpoints(db, job, run)
+            validate_selected_files(torrent, content, qbt.get_files(job.qbt_hash), scanned)
+            actual = inventory()
+            verify_inventory(content, actual, scanned, moved=moved, should_stop=stopped)
+            if moved:
+                # A cross-volume verification can take time. Recheck the whole
+                # tree and live ownership before allowing category/resume.
+                if inventory() != actual:
+                    raise InventoryMismatch("Promoted files changed during verification")
+                live = qbt.get_torrent(job.qbt_hash)
+                if live is None or self.guard.validate_destination(db, job, live) != content:
+                    raise InventoryMismatch("Torrent changed during promotion verification")
+        except ScanInterrupted:
+            # A shutdown may interrupt a long destination read. The committed
+            # promoting state stays resumable without a failed-attempt penalty.
+            return False
+        except InventoryMismatch as exc:
+            if moved:
+                # We can only rescan in staging. Keep a moved torrent stopped.
+                raise
+            run = self.queue_job(db, job)
+            job.scan_completed_at = None
+            job.last_error = run.last_error = f"Promotion paused for a fresh scan: {exc}"
+            db.commit()
+            return False
+        return not stopped() and db.scalar(
+            select(Job.state).where(Job.id == job.id)
+        ) == "promoting"
 
     def _finish_clean_scan(self, db: Session, job: Job, run: ScanRun) -> None:
         run.verdict = "clean"
@@ -859,6 +985,9 @@ class ScanCoordinator:
         if not job or not run or run.worker_id != claim.worker_id:
             return
         message = str(exc).strip() or repr(exc)
+        if run.current_file:
+            name = run.current_file if run.current_file != "." else Path(run.root_path or "").name
+            message += f" | file={json.dumps(name, ensure_ascii=True)}"
         db.execute(
             update(ScanFile)
             .where(ScanFile.job_id == job.id, ScanFile.status == "scanning")
@@ -880,6 +1009,11 @@ class ScanCoordinator:
             job.state = "error"
             job.is_terminal = True
             job.last_error = f"Scanner failed after {run.failure_count} attempts: {message}"
+        elif run.pause_requested:
+            job.state = "scan_paused"
+            job.is_terminal = False
+            job.last_error = f"Paused after a scan error. Resume to retry. {message}"
+            run.next_attempt_at = None
         else:
             delay = max(self.settings.scan_retry_base_seconds, 1) * (2 ** (run.failure_count - 1))
             run.next_attempt_at = datetime.utcnow() + timedelta(seconds=delay)
@@ -935,12 +1069,24 @@ class ScanCoordinator:
         db.commit()
         self._emit_scan_failure(job, message)
 
-    def _handle_policy_failure(self, db: Session, claim: ScanClaim, message: str) -> None:
+    def _handle_policy_failure(self, db: Session, claim: ScanClaim, error: ScannerPolicyError) -> None:
         db.rollback()
         job = db.get(Job, claim.job_id)
         run = db.get(ScanRun, claim.job_id)
         if not job or not run or run.worker_id != claim.worker_id:
             return
+        failure_kind = "scan_policy_limit"
+        message = str(error)
+        source = run.current_file
+        if source == "." and run.root_path:
+            source = Path(run.root_path).name
+        if isinstance(error, ScannerReviewError):
+            failure_kind = error.kind
+            if source:
+                message = str(error.with_context(file=source))
+        elif source:
+            message += f" | file={json.dumps(source, ensure_ascii=True)}"
+        self.logger.error("Scanner policy rejected job %s: %s", claim.job_id, message)
         db.execute(
             update(ScanFile)
             .where(ScanFile.job_id == job.id, ScanFile.status == "scanning")
@@ -964,7 +1110,7 @@ class ScanCoordinator:
         self._release_lease(run)
         db.add_all([job, run])
         db.commit()
-        self._emit_scan_failure(job, message, failure_kind="scan_policy_limit")
+        self._emit_scan_failure(job, message, failure_kind=failure_kind)
 
     def _should_yield(self, db: Session, job: Job, run: ScanRun, is_large: bool) -> bool:
         queued = list(

@@ -12,6 +12,17 @@ required**, including when restoring a backup. Fresh installations start paused
 so you can configure or restore them first. A working ClamD sidecar is still
 required by the example stack's `depends_on` before the application starts.
 
+Before upgrading, [finish promotions and hooks and back up
+Intake](README.md#upgrading-existing-installations). Staged files without
+clean SHA-256 checkpoints require rescanning. An already moved torrent or
+queued hook lacking that evidence requires review.
+
+Restrict access to trusted operators or use an authenticated reverse proxy.
+The admin token protects `/admin/` only. Ordinary job and scanner routes can
+expose paths and errors or change jobs without that token. Job responses omit
+magnet URIs and captured hook output. Unlock administration to read output
+through `GET /admin/jobs/{id}/output`.
+
 ## Deployment variables
 
 Magnet links and `.torrent` uploads share these same settings and mounts. Original
@@ -161,7 +172,7 @@ The tables below show built-in defaults, not overrides from your deployment.
 | `TI_LOCAL_MAX_GIB` | `200` | Per-torrent local-size ceiling; larger torrents use NAS staging. Not the scan limit. |
 | `TI_LOCAL_FREE_SPACE_BUFFER_GIB` | `5` | Reserve space in addition to outstanding-download capacity accounting. |
 | `TI_POLLING_INTERVAL_SECONDS` | `300` | Background management/reconciliation interval. Separate from scan scheduling. |
-| `TI_COMPLETION_GRACE_SECONDS` | `15` | Delay before completion/pause verification. |
+| `TI_COMPLETION_GRACE_SECONDS` | `15` | Delay after the first matching completion callback. Duplicate callbacks do not restart the wait. The scan scheduler rechecks qBittorrent after it expires. |
 
 Choose named locations in **Settings & Help → Downloads/storage**. These protected
 path changes use the editor's warning/review and pause/save/restart workflow. In
@@ -191,6 +202,9 @@ another NAS. Keep the marker out of the underlying unmounted host directory.
 The list and default, including effective environment overrides, are saved in
 `settings.json` and encrypted backups. A restore does not recreate host mounts.
 With an empty list, old `TI_NAS_STAGING_ROOT` deployments continue unchanged.
+For infected deletion verification, an unmarked NAS must match the device
+recorded for the infected file. An unavailable mount or missing device evidence
+keeps deletion pending. Provision a marker on each NAS for new jobs.
 
 ### Optional post-promotion actions
 
@@ -269,9 +283,12 @@ Failures/timeouts do not undo or repeat scanning, promotion or qBittorrent
 management; the main job remains done and the separate action status shows the error.
 Restarting during a running attempt marks it interrupted, because its external
 effects are unknown. Review its output/destination before an explicit hook retry;
-Intake does not automatically replay interrupted or failed attempts. **Retry hook**
-requires unlocked administration and a paused, drained controller; it queues the
-attempt for execution after resuming.
+Intake does not automatically replay interrupted or failed attempts. **Retry copy**
+and **Retry script** require unlocked administration and a paused, drained
+controller. A retry queues the attempt for execution after resuming. The
+worker checks the promoted source against the scan manifest before launching
+either action. A changed identity can trigger an extra full read for SHA-256
+verification. **Clear Completed** preserves failed and interrupted actions.
 See [copy setup and recovery](README.md#optional-post-promotion-copy) and
 [the recommended TrueNAS/VM category layout](docs/STORAGE_LAYOUT.md).
 
@@ -314,32 +331,50 @@ startup/health checks inspect database files on disk. They are independent check
 not interchangeable settings; the default ages differ, and an explicit 48-hour
 application policy is preserved during migration.
 
+ClamAV review holds appear in **Activity / Error** without a debug setting.
+See [diagnosing a review hold](README.md#diagnosing-a-clamav-review-hold)
+for the file, attachment, archive member and media window fields.
+
 ### Scheduling, retries and actions
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TI_PER_JOB_SCAN_WORKERS` | `1` | Parallel large-file windows within one torrent; set 4 for the previously discussed four-worker setup. |
-| `TI_CLAMD_MAX_INFLIGHT_REQUESTS` | `4` | Global concurrent scan requests across all torrents; maximum 4 for this sidecar. |
+| `TI_PER_JOB_SCAN_WORKERS` | `1` | Parallel large-file windows within one torrent. Set `4` to opt into four workers. |
+| `TI_CLAMD_MAX_INFLIGHT_REQUESTS` | `4` | Global concurrent ClamD requests across all torrents, up to four and subject to the fixed 3 GiB byte budget. |
 | `TI_MAX_CONCURRENT_SCANS` | `2` | Default torrent scan slots for a new queue or when a temporary boost ends. |
 | `TI_MAX_SCAN_SLOTS` | `4` | Hard ceiling for live scan-slot controls. |
 | `TI_MAX_CONCURRENT_LARGE_SCANS` | `1` | Concurrent torrents at or above the large-job threshold. |
 | `TI_LARGE_SCAN_GIB` | `2` | Threshold for the previous rule; not the largest accepted torrent size. |
-| `TI_SCAN_SCHEDULER_INTERVAL_SECONDS` | `3` | Interval between claiming pending scan work. |
+| `TI_SCAN_SCHEDULER_INTERVAL_SECONDS` | `3` | Interval for claiming scans, checking due callbacks and revisiting late local download metadata. |
 | `TI_SCAN_LEASE_SECONDS` | `90` | Scan ownership lease; effective minimum is also three heartbeats and 30 seconds. |
 | `TI_SCAN_HEARTBEAT_SECONDS` | `10` | Refresh cadence for active scan ownership/progress. |
-| `TI_SCAN_RETRY_BASE_SECONDS` | `30` | Starting delay for exponential retries. |
-| `TI_SCAN_MAX_FAILURES` | `3` | Consecutive failure threshold requiring an operator retry. |
+| `TI_SCAN_RETRY_BASE_SECONDS` | `30` | Starting delay for retryable scan failures. |
+| `TI_SCAN_MAX_FAILURES` | `3` | Consecutive scan failure threshold requiring an operator retry. |
 | `TI_SCAN_YIELD_AFTER_FILES` | `10` | Checkpointed files per turn before yielding to other jobs. |
 | `TI_PAUSE_CONFIRMATION_TIMEOUT_SECONDS` | `30` | Wait for qBittorrent to confirm pause before safety-sensitive operations. |
 | `TI_INFECTED_ACTION` | `hold` | `hold`, `quarantine` or explicit `delete` after verified infection. Never editable in the UI. |
 | `TI_QUARANTINE_ROOT` | `/quarantine` | Infection destination used only for `quarantine`. |
 | `TI_EVENT_DIR` | `/events` | Persistent structured-event spool; central notifier handles Telegram. |
 
+Intake caps the total bytes reserved for concurrent ClamD streams at **3 GiB**.
+Keep the sidecar's `4 GiB` temporary filesystem for parser headroom. Two
+`2000 MiB` requests will take turns even when scan slots are available.
+
+The scan retry settings do not control post-scan actions. Promotion and
+infection action errors retry after 30 seconds with exponential backoff up
+to 30 minutes. Pending threat notifications retry after 30 seconds. Check
+`TI_EVENT_DIR` for free space and permissions if delivery stalls.
+
 Saved runtime slot/maintenance requests live in SQLite, not settings.json; a
 restart does not simply discard those requests. Job-level paths, categories and
 custom tags also belong to their database records, not the global settings file.
 
 ## Token and backup limit
+
+Restore validates saved settings together with the receiving environment
+overrides at upload and again before replacement on startup. Resolve conflicts
+in the receiving deployment before retrying. The old data remains in place
+when those checks fail.
 
 The random administrator token is created only when `/app/data/admin-token` is
 absent, then reused on subsequent starts. Read it whenever needed with:

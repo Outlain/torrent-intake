@@ -2,7 +2,7 @@
 // Backend byte preservation is covered separately by Python/integration tests.
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {randomUUID} = require('node:crypto');
+const {createHash, randomUUID} = require('node:crypto');
 const puppeteer = require('puppeteer');
 const docker = (...args) => execFileSync('docker', args, {encoding: 'utf8'}).trim();
 const name = `ti-upload-ui-${randomUUID()}`;
@@ -53,6 +53,14 @@ let container, browser;
       scan_pause_requested: true, scan_current_file: null, final_category: 'TV',
       scan_completed_files: 2, scan_total_files: 5, scan_completed_bytes: 400, scan_total_bytes: 1000,
       scan_progress_percent: 40};
+    const warning = 'Duplicate JFIF header in JPEG data\n' + 'artwork/'.repeat(18) + 'cover.jpg' +
+      ' Heuristics.Broken.Media.JPEG.JFIFdupAppMarker';
+    const errorJob = {...queuedJob, id: 'error-test', state: 'error', can_edit_final_destination: false,
+      last_error: warning, nas_staging_path: '/nas/' + 'long-path'.repeat(70)};
+    const allJobs = [queuedJob, unavailableFallbackJob, unavailableNasJob, hookedJob, copiedJob,
+      scanningJob, pendingPauseJob, pausedJob, errorJob];
+    let unchangedResponses = 0;
+    const outputRequests = [];
     let finalDestinationPaused = false, knownPathRequests = 0, controllerStatusOverride = null, acceptDialogs = true;
     let failOnce = true, inFlight = 0, peak = 0;
     page.on('pageerror', error => errors.push(error.message));
@@ -101,7 +109,26 @@ let container, browser;
         return respond({hook_status: 'cancelled', message: 'Copy cancelled. No files were removed.'});
       }
       if (path === '/controller/status' && controllerStatusOverride) return respond(controllerStatusOverride);
-      if (path === '/jobs') return respond([queuedJob, unavailableFallbackJob, unavailableNasJob, hookedJob, copiedJob, scanningJob, pendingPauseJob, pausedJob]);
+      if (path === '/jobs') {
+        const params = new URL(request.url()).searchParams;
+        const offset = Number(params.get('offset')), limit = Number(params.get('limit'));
+        assert.equal(limit, 50);
+        const filtered = params.get('filter') === 'failed' ? allJobs.filter(job => job.state === 'error') : [...allJobs];
+        if (params.get('sort') === 'oldest') filtered.reverse();
+        const body = JSON.stringify(filtered.slice(offset, offset + limit).map(({hook_output, ...job}) => job));
+        const etag = '"' + createHash('sha256').update(body + filtered.length).digest('hex') + '"';
+        if (request.headers()['if-none-match'] === etag) {
+          unchangedResponses++;
+          return request.respond({status: 304, headers: {etag}});
+        }
+        return request.respond({status: 200, contentType: 'application/json', body, headers: {
+          etag, 'X-Total-Count': String(filtered.length), 'X-Failed-Count': '1', 'X-Clearable-Count': '0',
+        }});
+      }
+      if (path.endsWith('/output') && path.startsWith('/admin/jobs/')) {
+        outputRequests.push(request.headers());
+        return respond({hook_output: hookedJob.hook_output});
+      }
       if (path === '/qbt/final-path-suggestions') { knownPathRequests++; return respond({paths: ['/downloads/Shows']}); }
       if (path === '/fs/final-path-suggestions') return respond({paths: ['/downloads/Movies', '/downloads/TV']});
       if (path === '/qbt/tags') return respond({tags: ['Review']});
@@ -112,8 +139,7 @@ let container, browser;
     const fill = (selector, value) => page.$eval(selector, (node, value) => {
       node.value = value; node.dispatchEvent(new Event('input', {bubbles: true}));
     }, value);
-    // Job rows are replaced by the normal refresh. Re-resolve detached nodes
-    // while waiting for a visible, enabled click target instead of holding one.
+    // Allow the browser to scroll controls into view, including within the jobs pane.
     const click = selector => page.locator(selector).click();
     const choose = names => page.$eval('#torrent-file-input', (node, names) => {
       const selection = new DataTransfer();
@@ -130,6 +156,59 @@ let container, browser;
         scan_pause_requested: true, can_edit_final_destination: true});
       await page.setViewport({width, height: 900});
       await page.goto(`${origin}/ui`, {waitUntil: 'networkidle0'});
+      const v2 = 'magnet:?xt=urn:btmh:1220' + 'a'.repeat(64);
+      assert.deepEqual(await page.evaluate(uri => {
+        const hybrid = uri + '&xt=urn:btih:' + 'b'.repeat(40);
+        const parsed = parseMagnetInput([uri, hybrid, uri.slice(0, -1), uri + 'a'].join('\n'));
+        return [parsed.magnets[0].uri, parsed.duplicateLines, parsed.invalidHashLines];
+      }, v2), [v2, [2], [3, 4]]);
+
+      // Exercise both the conditional GET and a changed response during copy.
+      const previousUnchanged = unchangedResponses;
+      await page.evaluate(() => loadJobs({silent: true}));
+      assert(unchangedResponses > previousUnchanged, 'unchanged page should return 304');
+      await click('#jobs-activity');
+      await page.waitForFunction(() => document.querySelector('#jobs-scroll').scrollLeft > 0);
+      const fits = await page.evaluate(() => {
+        const wrap = document.querySelector('#jobs-scroll');
+        const node = document.querySelector('[data-job-id="error-test"] .scan-activity-copy');
+        const rect = node.getBoundingClientRect(), box = wrap.getBoundingClientRect();
+        return document.documentElement.scrollWidth <= innerWidth + 1 && wrap.scrollHeight > wrap.clientHeight
+          && node.scrollWidth <= node.clientWidth + 1 && rect.left >= box.left && rect.right <= box.right;
+      });
+      assert(fits, `the complete Activity / Error column must fit at ${width}px`);
+      await page.evaluate(() => {
+        const body = document.querySelector('#jobs-tbody');
+        const text = body.querySelector('tr[data-job-id="error-test"] .scan-activity-copy');
+        const details = body.querySelector('details');
+        details.open = true;
+        const wrap = document.querySelector('#jobs-scroll');
+        wrap.scrollTop = 40;
+        getSelection().selectAllChildren(text);
+        window.savedNodes = {text, details, left: wrap.scrollLeft, top: wrap.scrollTop,
+          marker: body.querySelector('tr[data-job-id="scanning-test"] .cell-name')};
+      });
+      errorJob.last_error = 'A newer warning';
+      scanningJob.activity_summary = 'Scanning updated file';
+      await page.evaluate(() => loadJobs({silent: true}));
+      assert.deepEqual(await page.evaluate(() => {
+        const {text, details, marker, left, top} = window.savedNodes;
+        const wrap = document.querySelector('#jobs-scroll');
+        return [text.isConnected, details.isConnected && details.open, marker.isConnected,
+          wrap.scrollLeft === left, wrap.scrollTop === top, getSelection().toString(),
+          marker.parentElement.querySelector('.scan-activity-copy').textContent];
+      }), [true, true, true, true, true, warning, 'Scanning updated file']);
+      await page.evaluate(() => { getSelection().removeAllRanges(); window.savedNodes.details.open = false; });
+      await page.waitForFunction(() => window.savedNodes.text.textContent === 'A newer warning');
+      errorJob.last_error = warning;
+      delete scanningJob.activity_summary;
+      await page.evaluate(() => loadJobs({silent: true}));
+      await click('#jobs-left');
+      await page.select('#jobs-filter-select', 'failed');
+      await page.waitForFunction(() => document.querySelector('#jobs-range').textContent === '1–1 of 1');
+      assert(await page.$eval('#clear-completed-button', button => button.disabled));
+      await page.select('#jobs-filter-select', 'all');
+      await page.waitForFunction(() => document.querySelector('#jobs-range').textContent === '1–9 of 9');
       const editSelector = '[data-edit-final-destination="queued-test"]';
       const editsBefore = finalDestinationEdits.length;
       const suggestionsBefore = knownPathRequests;
@@ -227,10 +306,10 @@ let container, browser;
       assert(await page.$eval('#nas-staging-field', node => node.hidden));
       assert.equal(await page.$eval('#nas-staging-select', node => node.value), 'main');
       assert.match(await page.$eval('#jobs-tbody .cell-stage', node => node.textContent), /local.*NAS fallback: Main NAS/);
-      assert.equal(await page.$eval('.job-hook-result pre', node => node.textContent), hookedJob.hook_output);
-      assert.equal(await page.$('.job-hook-result img'), null, 'hook output must be text, never HTML');
+      assert.equal(await page.$eval('.job-hook-result pre', node => node.textContent), '');
+      assert(await page.$eval('[data-hook-output]', node => node.hidden), 'logs require an administrator');
       assert.match(await page.$eval('.job-hook-result[data-job-id="hook-test"] summary', node => node.textContent), /Script status: failed/);
-      assert.match(await page.$eval('.job-hook-result[data-job-id="copy-test"]', node => node.textContent), /Copy status: interrupted.*Copy destination: \/copy-target\/Movies\/Action\/Film.*Saved copy rule: \/downloads\/Movies → \/copy-target\/Movies.*Copy output:.*Retry copy/s);
+      assert.match(await page.$eval('.job-hook-result[data-job-id="copy-test"]', node => node.textContent), /Copy status: interrupted.*Copy destination: \/copy-target\/Movies\/Action\/Film.*Saved copy rule: \/downloads\/Movies → \/copy-target\/Movies.*View copy output.*Retry copy/s);
       assert.equal(await page.$('.job-hook-result[data-job-id="copy-test"] img'), null, 'copy output must also be text, never HTML');
       assert(await page.$eval('[data-retry-hook]', node => node.hidden), 'hook retry must be administration-only');
       assert(await page.$eval('[data-cancel-copy="copy-test"]', node => node.hidden), 'copy cancellation must be administration-only');
@@ -292,6 +371,10 @@ let container, browser;
       assert.match(await page.$eval('#torrent-file-summary', node => node.textContent), /No .torrent/);
 
       // Single file and unchanged all-magnet bulk both remain usable.
+      await fill('#magnet-input', v2);
+      await click('#submit-button');
+      await page.waitForFunction(() => !document.querySelector('#submit-button').disabled);
+      assert.equal(JSON.parse(submitted.at(-1).body).magnet_uri, v2);
       await choose(['single.torrent']);
       await click('#submit-button');
       await page.waitForFunction(() => !document.querySelector('#submit-button').disabled);
@@ -343,6 +426,12 @@ let container, browser;
     await page.waitForFunction(() => !document.querySelector('[data-retry-hook]').disabled);
     await click('#settings-close-button');
     await click('.job-hook-result[data-job-id="hook-test"] summary');
+    assert.equal(outputRequests.length, 0, 'hook output must load only when explicitly requested');
+    await click('[data-hook-output="hook-test"]');
+    await page.waitForFunction(() => document.querySelector('.job-hook-result pre').textContent);
+    assert.equal(outputRequests[0]['x-ti-admin-token'], token);
+    assert.equal(await page.$eval('.job-hook-result pre', node => node.textContent), hookedJob.hook_output);
+    assert.equal(await page.$('.job-hook-result img'), null, 'hook output must be text, never HTML');
     const retried = page.waitForResponse(response => response.url().endsWith('/admin/jobs/hook-test/retry-hook'));
     await click('[data-retry-hook="hook-test"]'); await retried;
     assert(hookRetries.at(-1).headers['x-ti-admin-token'] === token, 'hook retry must use the unlocked administrator token');

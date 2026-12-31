@@ -7,7 +7,8 @@ from .paths import canonical_final_parent
 from .tags import MAX_CUSTOM_TAGS, normalize_custom_tags
 
 
-BTIH_PATTERN = re.compile(r"(^|[?&])xt=urn:btih:([A-Za-z0-9]{32}|[A-Fa-f0-9]{40})($|&)", re.IGNORECASE)
+BTIH_PATTERN = re.compile(r"(^|[?&])xt=urn:btih:([A-Z2-7]{32}|[A-F0-9]{40})($|&)", re.IGNORECASE | re.ASCII)
+BTMH_PATTERN = re.compile(r"(^|[?&])xt=urn:btmh:1220[A-F0-9]{64}($|&)", re.IGNORECASE | re.ASCII)
 MAGNET_URI_PATTERN = re.compile(r"magnet:\?(?:(?!\s|magnet:\?).)+", re.IGNORECASE)
 
 
@@ -48,9 +49,8 @@ class JobCreate(JobOptions):
         value = magnets[0] if magnets else value.strip()
         if not value.lower().startswith("magnet:?"):
             raise ValueError("Use a magnet link here, or upload a .torrent file through /jobs/torrent")
-        # Require a plausible BTIH hash to avoid opaque downstream qBittorrent errors.
-        if not BTIH_PATTERN.search(value):
-            raise ValueError("magnet_uri must include a valid xt=urn:btih hash")
+        if not (BTIH_PATTERN.search(value) or BTMH_PATTERN.search(value)):
+            raise ValueError("magnet_uri must include a valid BTIH or v2 BTMH hash")
         return value
 
 
@@ -69,7 +69,6 @@ class JobOut(BaseModel):
     id: str
     created_at: datetime
     updated_at: datetime
-    magnet_uri: str
     torrent_file_name: str | None = None
     final_parent: str
     can_edit_final_destination: bool = False
@@ -85,7 +84,6 @@ class JobOut(BaseModel):
     hook_copy_source_root: str | None = None
     hook_copy_relative_path: str | None = None
     hook_error: str | None = None
-    hook_output: str | None = None
     hook_exit_code: int | None = None
     staging_root_initial: str
     staging_root_actual: str | None
@@ -120,6 +118,7 @@ class JobOut(BaseModel):
     scan_queue_position: int | None = None
     scan_attempts: int = 0
     scan_last_error: str | None = None
+    scan_failed_file: str | None = None
     scan_is_large: bool = False
     scan_progress_percent: float | None = None
     scan_eta_seconds: int | None = None

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,7 @@ def main() -> None:
                     fingerprint = staged_source.stat()
                     checkpoint = ScanFile(
                         job_id=job.id, relative_path=".", size_bytes=9,
+                        content_sha256=hashlib.sha256(staged_source.read_bytes()).hexdigest(),
                         mtime_ns=fingerprint.st_mtime_ns, ctime_ns=fingerprint.st_ctime_ns,
                         device=fingerprint.st_dev, inode=fingerprint.st_ino, status="clean",
                         attempts=1, scanned_at=datetime.utcnow(), scanner_version=identity.raw_version,
@@ -373,8 +375,11 @@ def main() -> None:
                         new_job.state, new_job.is_terminal = "scan_clean", False
                         new_job.download_complete_at = new_job.scan_completed_at = datetime.utcnow()
                         fingerprint = staged_source.stat()
+                        db.add(ScanRun(job_id=new_job.id, root_path=str(staged_source), verdict="clean",
+                                       total_files=1, completed_files=1, total_bytes=9, completed_bytes=9))
                         db.add(ScanFile(
                             job_id=new_job.id, relative_path=".", size_bytes=9,
+                            content_sha256=hashlib.sha256(staged_source.read_bytes()).hexdigest(),
                             mtime_ns=fingerprint.st_mtime_ns, ctime_ns=fingerprint.st_ctime_ns,
                             device=fingerprint.st_dev, inode=fingerprint.st_ino, status="clean",
                             attempts=1, scanned_at=datetime.utcnow(), scanner_version=identity.raw_version,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from unittest.mock import patch
 from pathlib import Path
+from itertools import chain, repeat
 
 from app.scanner import (
     MediaProbe,
@@ -594,7 +596,6 @@ class InStreamTests(unittest.TestCase):
 
     def test_global_clamd_limit_allows_only_four_active_requests(self) -> None:
         service = ScannerService()
-        service._clamd_scan_slots = threading.BoundedSemaphore(4)
         active = 0
         maximum_active = 0
         lock = threading.Lock()
@@ -663,7 +664,7 @@ class InStreamTests(unittest.TestCase):
                 expected = file_identity(os.fstat(descriptor))
                 with (
                     patch("app.scanner.socket.socket") as socket_factory,
-                    patch("app.scanner.time.monotonic", side_effect=[0, 1, 61]),
+                    patch("app.scanner.time.monotonic", side_effect=chain([0, 1], repeat(61))),
                     self.assertRaisesRegex(ScannerUnavailable, "60-second timeout"),
                 ):
                     socket_factory.return_value.__enter__.return_value = (
@@ -754,6 +755,7 @@ class InStreamTests(unittest.TestCase):
 
             self.assertTrue(result.clean)
             self.assertEqual(received, [b"safe content"])
+            self.assertEqual(result.content_sha256, hashlib.sha256(received[0]).hexdigest())
 
     def test_replaced_path_is_not_recorded_clean(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

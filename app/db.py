@@ -89,6 +89,8 @@ SCHEMA_ADDITIONS: dict[str, dict[str, str]] = {
         "database_updated_at": "DATETIME",
         "policy_version": "VARCHAR(128)",
         "scan_method": "VARCHAR(64)",
+        "content_sha256": "VARCHAR(64)",
+        "threat_event_due_at": "DATETIME",
         "scan_started_at": "DATETIME",
         "scan_duration_seconds": "FLOAT",
     },
@@ -100,6 +102,7 @@ SCHEMA_ADDITIONS: dict[str, dict[str, str]] = {
 }
 
 SCHEMA_INDEXES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "ix_scan_files_threat_due": ("scan_files", ("threat_event_due_at",)),
     "ix_jobs_hook_due": ("jobs", ("hook_status", "hook_due_at")),
     "ix_scan_files_job_status_scanned": (
         "scan_files",

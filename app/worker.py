@@ -4,16 +4,17 @@ import asyncio
 import logging
 import socket
 import threading
+from datetime import datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from .config import get_settings
 from .db import SessionLocal
 from .models import Job
 from .post_promotion import PostPromotionRunner
 from .scan_coordinator import ScanClaim
-from .service import JobService
+from .service import JobService, QBT_LINK_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 QBT_HASH_RETRY_INTERVAL_SECONDS = 5
@@ -45,7 +46,11 @@ def _run_qbt_hash_retry_cycle(service: JobService) -> int:
             db.scalars(
                 select(Job)
                 .where(Job.is_terminal == False)
-                .where(Job.state == "waiting_for_qbt_hash")
+                .where(or_(
+                    Job.state == "waiting_for_qbt_hash",
+                    and_(Job.state == "adding_to_qbt",
+                         Job.updated_at <= datetime.utcnow() - timedelta(seconds=QBT_LINK_TIMEOUT_SECONDS)),
+                ))
                 .order_by(Job.created_at.asc())
             )
         )
@@ -65,12 +70,21 @@ def _recover_scan_state(service: JobService) -> None:
     with SessionLocal() as db:
         # No scan process survives an application restart, so every old lease is stale.
         service.scan_coordinator.recover_interrupted_scans(db, force=True)
-        service.process_scan_actions(db)
 
 
-def _run_scan_scheduler_cycle(service: JobService, scheduler_id: str) -> list[ScanClaim]:
+def _run_scan_action_cycle(service: JobService) -> bool:
     with SessionLocal() as db:
-        service.process_scan_actions(db)
+        return service.process_scan_actions(db)
+
+
+def _run_scan_scheduler_cycle(
+    service: JobService, scheduler_id: str, released_local_capacity: bool = False,
+) -> list[ScanClaim]:
+    with SessionLocal() as db:
+        if released_local_capacity:
+            # Keep admission checks serialized with download management.
+            service.process_waiting_for_local_space(db)
+        service.process_due_downloads(db)
         return service.scan_coordinator.claim_jobs(db, scheduler_id)
 
 
@@ -91,6 +105,7 @@ async def worker_loop(stop_event: asyncio.Event, scanner_stop_event: threading.E
     settings = get_settings()
     service = JobService()
     scanner_stop_event = scanner_stop_event or threading.Event()
+    service.scan_coordinator.promotion_stop = scanner_stop_event
     scheduler_id = f"{socket.gethostname()}:{uuid4().hex[:12]}"
     scan_tasks: dict[str, asyncio.Task[None]] = {}
     startup_diagnostics_logged = False
@@ -98,6 +113,7 @@ async def worker_loop(stop_event: asyncio.Event, scanner_stop_event: threading.E
     next_management_cycle = 0.0
     next_qbt_hash_retry_cycle = 0.0
     hook_task: asyncio.Task[None] | None = None
+    action_task: asyncio.Task[bool] | None = None
 
     try:
         try:
@@ -111,6 +127,17 @@ async def worker_loop(stop_event: asyncio.Event, scanner_stop_event: threading.E
 
         while not stop_event.is_set():
             _reap_scan_tasks(scan_tasks)
+            # A post-move digest can take minutes on network storage. Allow
+            # exactly one action cycle at a time, independent of scan claims.
+            released_local_capacity = False
+            if action_task is not None and action_task.done():
+                try:
+                    released_local_capacity = action_task.result()
+                except Exception:
+                    logger.exception("Post-scan actions failed")
+                action_task = None
+            if action_task is None:
+                action_task = asyncio.create_task(asyncio.to_thread(_run_scan_action_cycle, service))
             now = loop.time()
             if now >= next_management_cycle:
                 try:
@@ -131,7 +158,9 @@ async def worker_loop(stop_event: asyncio.Event, scanner_stop_event: threading.E
                 next_qbt_hash_retry_cycle = loop.time() + QBT_HASH_RETRY_INTERVAL_SECONDS
 
             try:
-                claims = await asyncio.to_thread(_run_scan_scheduler_cycle, service, scheduler_id)
+                claims = await asyncio.to_thread(
+                    _run_scan_scheduler_cycle, service, scheduler_id, released_local_capacity
+                )
             except Exception:
                 logger.exception("Scan scheduler cycle failed")
                 claims = []
@@ -155,6 +184,13 @@ async def worker_loop(stop_event: asyncio.Event, scanner_stop_event: threading.E
     finally:
         stop_event.set()
         scanner_stop_event.set()
+        if action_task is not None:
+            try:
+                await action_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Post-scan actions failed while shutting down")
         if hook_task is not None:
             try:
                 await hook_task

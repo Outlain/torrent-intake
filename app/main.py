@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -12,17 +13,19 @@ from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select, true, update
+from sqlalchemy.orm import Session, defer
+from pydantic import TypeAdapter
 from starlette.background import BackgroundTask
 from cryptography.exceptions import InvalidTag
 from .admin import Controller
 from .backup import MAX_BACKUP_BYTES, MAX_DATABASE_BYTES, create_backup, database_path, database_size_bytes
 from .config import Settings, get_settings, persist_settings
-from .restore import stage_restore
+from .restore import RestoreSettingsConflict, stage_restore
 from .state_files import write_private
 from .db import Base, engine, get_db, upgrade_schema, SessionLocal
 from .storage import pin_existing_jobs, validate_location_changes, require_storage, StorageUnavailable
@@ -43,6 +46,7 @@ from .schemas import (
     ScannerSlotsUpdate,
 )
 from .service import FinalDestinationConflict, JobService
+from .scan_coordinator import SCAN_ACTION_STATES, SCAN_QUEUE_STATES
 from .settings_view import build_settings_catalog
 from .settings_editor import SettingsEditError, pending_settings, revision, validate_draft
 from .qbt import QbtService
@@ -321,6 +325,14 @@ async def save_local_settings(request: Request):
     return {"restart_required": True, "message": "Settings saved locally. Restart the container to apply them."}
 
 
+@app.get("/admin/jobs/{job_id}/output")
+def read_action_output(job_id: str, db: Session = Depends(get_db)):
+    row = db.execute(select(Job.hook_output).where(Job.id == job_id)).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"hook_output": row.hook_output}
+
+
 @app.post("/admin/jobs/{job_id}/retry-hook")
 async def retry_promotion_hook(job_id: str):
     async with controller.operation_lock:
@@ -419,6 +431,8 @@ async def upload_backup(request: Request):
                             raise HTTPException(status_code=413, detail="Backup exceeds the upload size limit")
                         handle.write(chunk)
                 return await _finish_thread(stage_restore, upload, directory, settings, phrase)
+        except RestoreSettingsConflict as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (InvalidTag, ValueError, OSError, UnicodeError, zipfile.BadZipFile, sqlite3.DatabaseError):
             raise HTTPException(status_code=422, detail="Restore rejected. Check the passphrase, backup validity, local free space, and that the controller is drained. Existing data was not replaced.")
 
@@ -459,10 +473,50 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+COMPLETED_STATES = {"done", "infected_quarantined", "infected_deleted", "infected_held"}
+CLEARABLE_STATES = COMPLETED_STATES - {"infected_held"}
+JOB_LIST = TypeAdapter(list[JobOut])
+
+
 @app.get("/jobs", response_model=list[JobOut])
-def list_jobs(db: Session = Depends(get_db)):
-    jobs = list(db.scalars(select(Job).order_by(Job.created_at.desc())))
-    return _enrich_jobs(db, jobs)
+def list_jobs(
+    request: Request, db: Session = Depends(get_db), *,
+    limit: int | None = Query(None, ge=1, le=250), offset: int = Query(0, ge=0),
+    sort: Literal["newest", "oldest"] = "newest",
+    view: Literal["all", "scan_queue", "scan_paused", "completed", "failed", "downloading"] = Query("all", alias="filter"),
+):
+    # Keep the unpaged API for existing clients. The dashboard requests one
+    # page, with filtering and sorting applied before loading the rows.
+    scan_states = SCAN_QUEUE_STATES | SCAN_ACTION_STATES
+    predicate = {
+        "all": true(), "scan_queue": Job.state.in_(scan_states),
+        "scan_paused": Job.state == "scan_paused", "completed": Job.state.in_(COMPLETED_STATES),
+        "failed": Job.state == "error",
+        "downloading": Job.state.not_in(scan_states | COMPLETED_STATES | {"error"}),
+    }[view]
+    total, failed, clearable = db.execute(select(
+        func.count(Job.id).filter(predicate), func.count(Job.id).filter(Job.state == "error"),
+        func.count(Job.id).filter(service._clearable_jobs(CLEARABLE_STATES)),
+    )).one()
+    order = (Job.created_at.desc(), Job.id.desc()) if sort == "newest" else (Job.created_at, Job.id)
+    rows = db.scalars(select(Job).options(defer(Job.magnet_uri), defer(Job.hook_output))
+                      .where(predicate).order_by(*order).offset(offset).limit(limit))
+    jobs = _enrich_jobs(db, list(rows))
+    # Live qB stats can change without a database timestamp. Compare the
+    # actual response, including counts, before suppressing its transfer.
+    body = JOB_LIST.dump_json(JOB_LIST.validate_python(jobs))
+    tag = hashlib.sha256(f"{total}/{failed}/{clearable}/".encode() + body).hexdigest()
+    headers = {"ETag": f'"{tag}"', "Cache-Control": "private, no-cache",
+               "X-Total-Count": str(total), "X-Failed-Count": str(failed), "X-Clearable-Count": str(clearable)}
+    if request.headers.get("If-None-Match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(body, headers=headers, media_type="application/json")
+
+
+@app.post("/jobs/retry-failed", response_model=JobBulkResult)
+def retry_failed_jobs(db: Session = Depends(get_db)):
+    ids = list(db.scalars(select(Job.id).where(Job.state == "error").order_by(Job.created_at, Job.id)))
+    return service.retry_jobs(db, job_ids=ids)
 
 
 @app.post("/jobs", response_model=JobOut)
@@ -675,7 +729,7 @@ def bulk_delete_jobs(payload: JobSelectionIn, db: Session = Depends(get_db)):
 def clear_completed_jobs(db: Session = Depends(get_db)):
     return service.delete_jobs_by_states(
         db,
-        states={"done", "infected_held", "infected_quarantined", "infected_deleted"},
+        states=CLEARABLE_STATES,
     )
 
 
@@ -709,7 +763,7 @@ def qbt_complete_event(payload: CompletionEventIn, db: Session = Depends(get_db)
     if not job:
         raise HTTPException(status_code=404, detail="No matching job found")
     try:
-        job = service.process_job_immediately(db, job_id=job.id, ignore_event_grace=True)
+        job = service.process_job_immediately(db, job_id=job.id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -755,15 +809,12 @@ def qbt_complete_event_form(
 
 
 @app.get("/ui", response_class=HTMLResponse)
-def ui(request: Request, db: Session = Depends(get_db)):
-    jobs = list(db.scalars(select(Job).order_by(Job.created_at.desc()).limit(50)))
-    jobs = _enrich_jobs(db, jobs)
+def ui(request: Request):
     return TEMPLATES.TemplateResponse(
         request,
         "index.html",
         {
             "title": settings.ui_title,
-            "jobs": jobs,
             "settings": settings,
             "settings_catalog": build_settings_catalog(settings, pending_settings(settings)),
             "max_custom_tags": MAX_CUSTOM_TAGS,

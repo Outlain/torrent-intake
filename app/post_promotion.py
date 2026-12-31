@@ -22,9 +22,11 @@ from .config import get_settings
 from .copy_action import validate_destination as validate_copy_destination
 from .db import SessionLocal
 from .event_writer import emit_event
+from .integrity import verify_inventory
 from .models import Job, ScanFile
 from .paths import canonical_final_parent
 from .qbt import QbtService
+from .scanner import FileIdentity, ScanInterrupted, file_identity
 from .storage import StorageUnavailable, require_final_storage
 from .torrent_guard import TorrentSafetyGuard
 
@@ -141,15 +143,15 @@ def _no_symlinks(path: Path) -> os.stat_result:
     return info
 
 
-def _filesystem_manifest(source: Path, stop_event: asyncio.Event | None = None) -> dict[str, int]:
+def _filesystem_manifest(source: Path, stop_event: asyncio.Event | None = None) -> dict[str, FileIdentity]:
     info = _no_symlinks(source)
     if stat.S_ISREG(info.st_mode):
         if not os.access(source, os.R_OK):
             raise HookNotReady(f"promoted content is not readable: {source}")
-        return {".": info.st_size}
+        return {".": file_identity(info)}
     if not stat.S_ISDIR(info.st_mode):
         raise RuntimeError(f"promoted content is not a regular file or directory: {source}")
-    manifest: dict[str, int] = {}
+    manifest: dict[str, FileIdentity] = {}
 
     def enumeration_failed(error: OSError) -> None:
         raise HookNotReady(f"promoted content cannot be enumerated: {error}") from error
@@ -173,7 +175,7 @@ def _filesystem_manifest(source: Path, stop_event: asyncio.Event | None = None) 
                 raise RuntimeError(f"promoted content contains a symbolic link or special file: {candidate}")
             if not os.access(candidate, os.R_OK):
                 raise HookNotReady(f"promoted content is not readable: {candidate}")
-            manifest[candidate.relative_to(source).as_posix()] = info.st_size
+            manifest[candidate.relative_to(source).as_posix()] = file_identity(info)
     return manifest
 
 
@@ -252,9 +254,14 @@ class PostPromotionRunner:
         scanned = list(db.scalars(select(ScanFile).where(ScanFile.job_id == job.id)))
         if not scanned or any(item.status != "clean" for item in scanned):
             raise RuntimeError("promoted content has no complete clean scan manifest")
-        expected = {item.relative_path: item.size_bytes for item in scanned}
-        if actual != expected:
-            raise RuntimeError("promoted content no longer matches the clean scan manifest (file paths or sizes changed)")
+        try:
+            verify_inventory(
+                source, actual, scanned, moved=True, should_stop=stop_event.is_set if stop_event else None,
+            )
+            if _filesystem_manifest(source, stop_event) != actual:
+                raise RuntimeError("Promoted files changed during hook integrity checks")
+        except (ScanInterrupted, OSError) as exc:
+            raise HookNotReady(f"Hook integrity check interrupted: {exc}") from exc
 
         # Do the live qB check last, after any potentially large tree walk, so a
         # moving/incomplete/reassigned torrent can never reach the executor.

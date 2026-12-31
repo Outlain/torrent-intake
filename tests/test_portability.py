@@ -246,6 +246,30 @@ class BackupRestoreTests(unittest.TestCase):
                 self.assertEqual(database_size_bytes(self.settings), logical_size)
         self.assertEqual(job_ids(source), ["original"])
 
+    def test_restore_rechecks_client_environment_at_both_boundaries(self):
+        self.settings.post_promotion_copy_enabled = True
+        persist_settings(self.settings)
+        backup = self.backup()
+        destination = self.root / "receiver"
+        destination.mkdir()
+        current = make_database(destination, "unchanged")
+        conflict = {"TI_POST_PROMOTION_ENABLED": "true", "TI_POST_PROMOTION_SCRIPT": "/hooks/custom"}
+        with patch.dict(os.environ, {"TI_DATA_DIR": str(destination)}):
+            persist_settings(current)
+            first, second = destination / "first", destination / "second"
+            first.mkdir()
+            second.mkdir()
+            with patch.dict(os.environ, conflict), self.assertRaisesRegex(ValueError, "TI_POST_PROMOTION_ENABLED"):
+                stage_restore(backup, first, current, PASSPHRASE)
+            self.assertFalse((destination / ".restore-pending").exists())
+            stage_restore(backup, second, current, PASSPHRASE)
+            with patch.dict(os.environ, conflict), self.assertRaisesRegex(ValueError, "TI_POST_PROMOTION_SCRIPT"):
+                apply_pending_restore(current)
+            self.assertTrue((destination / ".restore-pending").exists())
+            self.assertEqual(job_ids(database_path(current)), ["unchanged"])
+            apply_pending_restore(current)
+            self.assertEqual(job_ids(database_path(current)), ["original"])
+
     def test_restore_is_staged_then_rebased_and_applied_offline_with_rollback(self):
         backup = self.backup()
         destination = self.root / "new-machine"

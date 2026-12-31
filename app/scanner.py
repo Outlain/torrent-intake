@@ -30,6 +30,10 @@ LIMIT_DETECTION_MARKERS = (
     "stream size limit exceeded",
 )
 STREAM_CHUNK_BYTES = 1024 * 1024
+# The bundled 4 GiB tmpfs also holds the daemon's logs and parser scratch.
+# Bound concurrent staged streams even when the scan queue is boosted.
+CLAMD_STAGING_BUDGET = 3 * 1024**3
+DUPLICATE_JFIF = "heuristics.broken.media.jpeg.jfifdupappmarker"
 MAX_REPLY_BYTES = 1024 * 1024
 FileIdentity = tuple[int, int, int, int, int]
 SCANNER_IMPLEMENTATION_POLICY = "bounded-media-attachments-v4-archive-directories"
@@ -124,6 +128,7 @@ class ScanResult:
     threat_name: str | None = None
     raw_output: str = ""
     scan_method: str = "clamd_native"
+    content_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,25 @@ class ScannerDefinitionsStale(RuntimeError):
 
 class ScannerPolicyError(RuntimeError):
     pass
+
+
+class ScannerReviewError(ScannerPolicyError):
+    """A ClamD review finding. Preserve its category across nested scans."""
+
+    def __init__(self, message: str, *, kind: str, rule: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.rule = rule
+
+    def with_context(self, **fields: str | int) -> ScannerReviewError:
+        # Stream titles, archive names and filesystem names are untrusted.
+        def render(value: str | int) -> str:
+            if isinstance(value, str) and len(value) > 256:
+                value = value[:120] + "...[truncated]..." + value[-112:]
+            return json.dumps(value, ensure_ascii=True)
+
+        details = " ".join(f"{key}={render(value)}" for key, value in fields.items())
+        return ScannerReviewError(f"{self} | {details}", kind=self.kind, rule=self.rule)
 
 
 class ScannerLimitError(ScannerPolicyError):
@@ -223,11 +247,21 @@ def parse_scan_response(response: str) -> tuple[bool, str | None]:
         return False, None
     if response.endswith(" FOUND"):
         threat_name = response.rsplit(": ", 1)[-1].removesuffix(" FOUND").strip() or "unknown"
-        if threat_name.casefold().startswith((
+        normalized = threat_name.casefold()
+        if normalized.startswith((
             "heuristics.encrypted.", "heuristics.broken.", "broken.executable", "broken.media",
         )):
-            raise ScannerPolicyError(
-                f"ClamAV reported encrypted or malformed content requiring review, not a malware verdict: {threat_name}"
+            if normalized.startswith("heuristics.encrypted."):
+                kind, reason = "scan_encrypted", "Encrypted content"
+            elif normalized.startswith(("heuristics.broken.media", "broken.media")):
+                kind, reason = "scan_broken_media", "Malformed media"
+                if normalized == DUPLICATE_JFIF:
+                    reason = "Duplicate JFIF header in JPEG data"
+            else:
+                kind, reason = "scan_broken_content", "Malformed content"
+            raise ScannerReviewError(
+                f"{reason}. Review required. Malware status undetermined."
+                f" ClamAV rule={json.dumps(threat_name[:256], ensure_ascii=True)}", kind=kind, rule=normalized,
             )
         return True, threat_name
     if response.endswith(" ERROR"):
@@ -499,9 +533,8 @@ class ScannerService:
         self._health_lock = threading.Lock()
         self._cached_health: ScannerHealth | None = None
         self._cached_health_at = 0.0
-        self._clamd_scan_slots = threading.BoundedSemaphore(
-            min(max(int(self.settings.clamd_max_inflight_requests), 1), 4)
-        )
+        self._capacity = threading.Condition()
+        self._active_requests = self._staged_bytes = 0
 
     def policy_version(self) -> str:
         policy = {
@@ -587,6 +620,17 @@ class ScannerService:
             started = time.monotonic()
             native_deadline = min(_deadline, started + max(self.settings.scanner_scan_timeout_seconds, 60))
             is_archive = _allow_archives and archive_format(descriptor) is not None
+            # Hash exactly the native input while sending it. If a native limit
+            # stops the stream early, the coordinator fingerprints the whole
+            # original after the fallback succeeds, just as for oversized files.
+            digest = hashlib.sha256()
+            hashed_bytes = 0
+
+            def record_chunk(data: bytes) -> None:
+                nonlocal hashed_bytes
+                digest.update(data)
+                hashed_bytes += len(data)
+
             if initial_stat.st_size <= self.settings.scanner_max_file_bytes:
                 try:
                     infected, threat_name, output = self._scan_descriptor(
@@ -596,8 +640,18 @@ class ScannerService:
                         heartbeat=heartbeat,
                         should_stop=should_stop,
                         deadline=native_deadline,
+                        on_chunk=record_chunk,
                     )
                     scan_method = "clamd_native"
+                except ScannerReviewError as exc:
+                    finding = exc.with_context(stage="native")
+                    if exc.rule == DUPLICATE_JFIF:
+                        finding = self._locate_jpeg_review(
+                            finding, descriptor, path, expected, identity=identity, is_archive=is_archive,
+                            deadline=min(native_deadline, time.monotonic() + 30),
+                            heartbeat=heartbeat, should_stop=should_stop,
+                        )
+                    raise finding from exc
                 except ScannerLimitError as native_limit:
                     if not native_limit.can_use_media_fallback:
                         raise
@@ -616,6 +670,8 @@ class ScannerService:
                                 descriptor, path, expected, heartbeat=heartbeat,
                                 should_stop=should_stop, deadline=_deadline,
                             )
+                    except ScannerReviewError as exc:
+                        raise exc.with_context(native_limit=native_limit.limit_name) from exc
                     except ScannerPolicyError as fallback_error:
                         fallback = "archive" if is_archive else "verified-media"
                         raise ScannerPolicyError(
@@ -667,9 +723,47 @@ class ScannerService:
                 threat_name=threat_name,
                 raw_output=output,
                 scan_method=scan_method,
+                content_sha256=digest.hexdigest() if not infected and hashed_bytes == expected[2] else None,
             )
         finally:
             os.close(descriptor)
+
+    def _locate_jpeg_review(
+        self, original: ScannerReviewError, descriptor: int, path: str, expected: FileIdentity, *,
+        identity: ScannerIdentity, is_archive: bool, deadline: float,
+        heartbeat: Callable[[], bool] | None, should_stop: Callable[[], bool] | None,
+    ) -> ScannerReviewError:
+        """Narrow a native INSTREAM warning. No outcome can clear the original hold."""
+        try:
+            header = os.pread(descriptor, 12, 0)
+            if is_archive and self.settings.archive_enabled:
+                infected, threat, _ = self._scan_archive_descriptor(
+                    descriptor, path, expected, identity=identity, deadline=deadline,
+                    heartbeat=heartbeat, should_stop=should_stop,
+                )
+            elif header.startswith(b"\x1aE\xdf\xa3") or header[4:8] == b"ftyp":
+                probe = self._probe_large_media_descriptor(
+                    descriptor, path, deadline=deadline, require_video=False,
+                    heartbeat=heartbeat, should_stop=should_stop,
+                )
+                infected, threat, _ = self._scan_media_attachments(
+                    descriptor, path, expected, probe, deadline=deadline,
+                    heartbeat=heartbeat, should_stop=should_stop,
+                )
+            else:
+                return original
+        except ScanInterrupted:
+            raise
+        except ScannerReviewError as inner:
+            if inner.rule == original.rule:
+                return inner.with_context(diagnostic="same rule reproduced inside native input")
+            return original.with_context(diagnostic="different inner warning", inner_rule=inner.rule)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Never substitute a transient helper/daemon failure for a known hold.
+            return original.with_context(diagnostic="inner check incomplete", reason=type(exc).__name__)
+        if infected:
+            return original.with_context(diagnostic="additional threat reported", threat=threat or "unknown")
+        return original.with_context(diagnostic="no matching inner object identified")
 
     def _load_health(self) -> ScannerHealth:
         checked_at = datetime.utcnow()
@@ -806,6 +900,7 @@ class ScannerService:
         heartbeat: Callable[[], bool] | None,
         should_stop: Callable[[], bool] | None,
         deadline: float | None = None,
+        on_chunk: Callable[[bytes], None] | None = None,
     ) -> tuple[bool, str | None, str]:
         timeout = max(int(self.settings.scanner_scan_timeout_seconds), 60)
         deadline = min(deadline or float("inf"), time.monotonic() + timeout)
@@ -817,6 +912,7 @@ class ScannerService:
             timeout_description=f"configured {timeout}-second timeout",
             heartbeat=heartbeat,
             should_stop=should_stop,
+            on_chunk=on_chunk,
         )
         self._verify_file_identity(descriptor, path, expected)
         output = raw_reply.decode("utf-8", errors="replace")
@@ -857,6 +953,8 @@ class ScannerService:
                     member_path, identity=identity, heartbeat=heartbeat, should_stop=should_stop,
                     _deadline=deadline, _allow_archives=False,
                 )
+            except ScannerReviewError as exc:
+                raise exc.with_context(archive_member=name) from exc
             except ScannerPolicyError as exc:
                 raise ScannerPolicyError(f"archive member {json.dumps(name)} could not be inspected: {exc}: {path}") from exc
             return result.infected, result.threat_name, result.scan_method
@@ -1025,6 +1123,8 @@ class ScannerService:
         reply = f"offset={offset} length={length} {output[:500]}"
         try:
             infected, threat_name = parse_scan_response(output)
+        except ScannerReviewError as exc:
+            raise exc.with_context(stage="media_window", offset=offset, length=length) from exc
         except ScannerLimitError as exc:
             if not exc.can_subdivide:
                 raise ScannerPolicyError(
@@ -1243,10 +1343,22 @@ class ScannerService:
                 target.flush()
                 info = os.fstat(target.fileno())
                 # Never subdivide an attachment or send it to media fallback.
-                infected, threat, _ = self._scan_descriptor(
-                    target.fileno(), target.name, file_identity(info), deadline=deadline,
-                    heartbeat=heartbeat, should_stop=should_stop,
-                )
+                try:
+                    infected, threat, _ = self._scan_descriptor(
+                        target.fileno(), target.name, file_identity(info), deadline=deadline,
+                        heartbeat=heartbeat, should_stop=should_stop,
+                    )
+                except ScannerReviewError as exc:
+                    raise exc.with_context(
+                        stage="attachment", stream_index=attachment.index,
+                        attachment=attachment.filename, extracted_bytes=size,
+                    ) from exc
+                except ScannerLimitError as exc:
+                    raise ScannerLimitError(
+                        f"{exc} | stage=\"attachment\" stream_index={attachment.index} "
+                        f"attachment={json.dumps(attachment.filename)} extracted_bytes={size}",
+                        limit_name=exc.limit_name,
+                    ) from exc
                 self._verify_file_identity(descriptor, path, expected)
                 if infected:
                     return True, threat, f"attachment stream={attachment.index} threat={threat}"
@@ -1349,6 +1461,7 @@ class ScannerService:
         timeout_description: str,
         heartbeat: Callable[[], bool] | None,
         should_stop: Callable[[], bool] | None,
+        on_chunk: Callable[[bytes], None] | None = None,
     ) -> bytes:
         socket_path = self.settings.clamd_socket_path
         interval = min(max(int(self.settings.scan_heartbeat_seconds), 1), 30)
@@ -1363,6 +1476,7 @@ class ScannerService:
         acquired_slot = False
         try:
             acquired_slot = self._acquire_clamd_scan_slot(
+                length=length,
                 deadline=deadline,
                 check_deadline=check_deadline,
                 heartbeat=heartbeat,
@@ -1380,14 +1494,16 @@ class ScannerService:
                     check_deadline()
                     if should_stop and should_stop():
                         raise ScanInterrupted("scan interrupted; the current file will be retried")
-                    chunk = os.pread(
-                        descriptor,
-                        min(STREAM_CHUNK_BYTES, remaining),
-                        current_offset,
-                    )
+                    try:
+                        chunk = os.pread(descriptor, min(STREAM_CHUNK_BYTES, remaining), current_offset)
+                    except OSError as exc:
+                        # Keep storage errors on the bounded file retry path.
+                        raise RuntimeError(f"Storage read failed at byte {current_offset}: {exc}") from exc
                     if not chunk:
                         raise RuntimeError("scan file became shorter while ClamD received it")
                     client.sendall(struct.pack("!I", len(chunk)) + chunk)
+                    if on_chunk:
+                        on_chunk(chunk)
                     current_offset += len(chunk)
                     remaining -= len(chunk)
                     if time.monotonic() - last_heartbeat >= interval:
@@ -1409,32 +1525,37 @@ class ScannerService:
             raise ScannerUnavailable(f"lost connection to clamd socket {socket_path}: {exc}") from exc
         finally:
             if acquired_slot:
-                self._clamd_scan_slots.release()
+                with self._capacity:
+                    self._active_requests -= 1
+                    self._staged_bytes -= length
+                    self._capacity.notify_all()
         return raw_reply
 
     def _acquire_clamd_scan_slot(
         self,
         *,
+        length: int,
         deadline: float,
         check_deadline: Callable[[], None],
         heartbeat: Callable[[], bool] | None,
         should_stop: Callable[[], bool] | None,
     ) -> bool:
-        if self._clamd_scan_slots.acquire(blocking=False):
-            return True
-
+        if not 0 <= length <= CLAMD_STAGING_BUDGET:
+            raise ScannerPolicyError("Requested stream exceeds the ClamD staging budget")
+        maximum = min(max(int(self.settings.clamd_max_inflight_requests), 1), 4)
         interval = min(max(int(self.settings.scan_heartbeat_seconds), 1), 30)
         while True:
             check_deadline()
             if should_stop and should_stop():
                 raise ScanInterrupted("scan interrupted while waiting for ClamD capacity")
+            with self._capacity:
+                if self._active_requests < maximum and self._staged_bytes + length <= CLAMD_STAGING_BUDGET:
+                    self._active_requests += 1
+                    self._staged_bytes += length
+                    return True
+                self._capacity.wait(min(interval, max(0, deadline - time.monotonic())))
             if heartbeat and not heartbeat():
                 raise ScanInterrupted("scan lease was lost while waiting for ClamD capacity")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                check_deadline()
-            if self._clamd_scan_slots.acquire(timeout=min(interval, remaining)):
-                return True
 
     @staticmethod
     def _receive_reply(

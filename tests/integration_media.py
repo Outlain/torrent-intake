@@ -135,6 +135,49 @@ def run() -> None:
         database_updated_at=None, policy_version=scanner.policy_version(), raw_version=version,
     )
     print(f"Testing with {version}", flush=True)
+    # Exercise the real parser, independent of the synthetic signature DB.
+    jfif = bytes.fromhex("ff e0 00 10 4a 46 49 46 00 01 01 00 00 01 00 01 00 00")
+    cover = ROOT / "duplicate-header.jpg"
+    cover.write_bytes(b"\xff\xd8" + jfif * 2 + bytes.fromhex("ff da 00 08 01 01 00 00 3f 00") + bytes(300) + b"\xff\xd9")
+    try:
+        scanner.scan_path(str(cover), identity=identity)
+    except ScannerPolicyError as exc:
+        assert "Duplicate JFIF" in str(exc) and 'stage="native"' in str(exc), exc
+        print("PASS duplicate JFIF review with real ClamD", flush=True)
+    else:
+        raise AssertionError("Duplicate JFIF should require review")
+    zipped = ROOT / "duplicate-header.zip"
+    with zipfile.ZipFile(zipped, "w") as archive:
+        archive.writestr("artwork/poster.jpg", cover.read_bytes())
+    scratch = Path(os.environ.get("TI_TEST_ARCHIVE_SCRATCH", str(ROOT / "external-archive-scratch")))
+    scratch.mkdir(exist_ok=True)
+    marker = scratch / ".mounted"
+    marker.touch()
+    zip_settings = scanner.settings.model_copy(update={
+        "archive_scratch_dir": str(scratch), "archive_scratch_mount_marker": str(marker),
+        "archive_free_space_buffer_gib": 0,  # Disposable 64 MiB test mount.
+    })
+    try:
+        with patch.object(scanner, "settings", zip_settings):
+            scanner.scan_path(str(zipped), identity=identity)
+    except ScannerPolicyError as exc:
+        assert "Duplicate JFIF" in str(exc) and 'archive_member="artwork/poster.jpg"' in str(exc), exc
+        print("PASS duplicate JFIF located inside native ZIP with real ClamD", flush=True)
+    else:
+        raise AssertionError("ZIP with duplicate JFIF should require review")
+    picture = (ROOT / "cover-mjpeg-clean.image").read_bytes()
+    cover.write_bytes(picture[:2] + jfif * 2 + picture[2:])
+    embedded = make_video("duplicate-cover.mkv", "matroska", attachment=cover.name,
+                          filename="poster.jpg", mimetype="image/jpeg")
+    try:
+        scanner.scan_path(str(embedded), identity=identity)
+    except ScannerPolicyError as exc:
+        assert all(detail in str(exc) for detail in (
+            "Duplicate JFIF", 'stage="attachment"', "stream_index=1", "attachment=",
+        )), exc
+        print("PASS duplicate JFIF located in extracted MKV cover with real ClamD", flush=True)
+    else:
+        raise AssertionError("Attached duplicate JFIF should require review")
     (ROOT / "clean.xml").write_bytes(b"<movie><title>Fixture</title></movie>")
     (ROOT / "infected.xml").write_bytes(b"<movie><plot>" + b" " * 4096 + EICAR + b"</plot></movie>")
     clean_asf = make_video("asf-with-avi-name.avi", "asf")
